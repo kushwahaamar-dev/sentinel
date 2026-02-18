@@ -552,15 +552,15 @@ export default function App() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-ocean text-gray-100 font-mono">
+    <div className="min-h-screen bg-ocean text-slate-900 font-mono">
       {/* Top Navigation Bar */}
-      <div className="fixed top-0 left-0 right-0 z-40 glass border-b border-white/5">
+      <div className="fixed top-0 left-0 right-0 z-40 glass border-b border-slate-200/70">
         <div className="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <ShieldCheck className="text-neon h-6 w-6" />
             <div>
-              <div className="text-sm font-semibold text-white">Universal Sentinel</div>
-              <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400">
+                <div className="text-sm font-semibold text-slate-900">Universal Sentinel</div>
+              <div className="text-[10px] uppercase tracking-[0.2em] text-slate-500">
                 Autonomous Parametric Insurance
               </div>
             </div>
@@ -570,7 +570,7 @@ export default function App() {
             {/* Mode Toggle - Prominent position */}
             <ModeToggle mode={mode} onModeChange={handleModeChange} apiUrl={API_URL} />
             
-            <div className="w-px h-6 bg-white/10 mx-1" />
+            <div className="w-px h-6 bg-slate-200 mx-1" />
             
             <StatsPanel apiUrl={API_URL} />
             <HistoryPanel apiUrl={API_URL} />
@@ -583,8 +583,8 @@ export default function App() {
         {/* Left Panel: Globe */}
         <div className="w-full lg:w-8/12 h-full relative flex-1">
           <div className="absolute top-4 left-4 z-10 pointer-events-none">
-             <div className="text-xs uppercase tracking-[0.2em] text-emerald-300 mb-1">Live Feed</div>
-             <div className="text-2xl font-bold text-white tracking-tighter">GLOBAL MONITORING</div>
+             <div className="text-xs uppercase tracking-[0.2em] text-emerald-600 mb-1">Live Feed</div>
+             <div className="text-2xl font-bold text-slate-900 tracking-tighter">GLOBAL MONITORING</div>
              {lastPollTime && mode === "LIVE" && (
                <div className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">
                  <RefreshCw size={10} />

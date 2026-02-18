@@ -1,16 +1,15 @@
 /** @type {import('tailwindcss').Config} */
 export default {
-  darkMode: "class",
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
       colors: {
-        ocean: "#050505",
-        land: "#1a1a1a",
-        neon: "#00e0ff",
-        quake: "#ff3366",
-        fire: "#ff9d00",
-        storm: "#9b5cff"
+        ocean: "#f5f7fb",
+        land: "#e2e8f0",
+        neon: "#2563eb",
+        quake: "#b91c1c",
+        fire: "#ea580c",
+        storm: "#7c3aed"
       },
       fontFamily: {
         mono: ["JetBrains Mono", "ui-monospace", "SFMono-Regular", "monospace"]
