@@ -1,29 +1,34 @@
-import logging
 import asyncio
-from typing import List, Optional, Dict, Any
+from collections import Counter
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone, timedelta
-import re
-import hashlib
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+from typing import List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlmodel import select, desc, func
+from sqlmodel import desc, func, select
 
-from backend.config import get_settings
-from backend.services.ingestion import IngestionSwitchboard, SourceEvent
 from backend.agent import get_ai_decision
-from backend.services.onchain import PayoutTransactor
+from backend.config import get_settings
+from backend.database import SentinelEventDB, SentinelLog, get_session, init_db
+from backend.policy import (
+    DEFAULT_INITIAL_VAULT_USDC,
+    compute_event_id,
+    enforce_decision_policy,
+    normalize_text,
+    trigger_bucket,
+)
+from backend.services.ingestion import IngestionSwitchboard, SourceEvent
 from backend.services.ngo_manager import NGOManager
-from backend.database import init_db, get_session, SentinelLog, SentinelEventDB
+from backend.services.onchain import PayoutTransactor
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
-
-# Initialize NGO Manager
 ngo_manager = NGOManager()
 
 LIVE_EVENT_CACHE: dict[str, dict] = {}
@@ -34,106 +39,111 @@ SOURCE_STATUS_CACHE: dict[str, dict] = {
 }
 STARTUP_TIME = datetime.now(timezone.utc)
 
+
+async def _append_logs(*entries: Tuple[str, str]) -> None:
+    async for session in get_session():
+        for text, status in entries:
+            session.add(SentinelLog(text=text, status=status))
+        await session.commit()
+
+
+async def _get_payout_summary(session, include_disaster_type: bool = False):
+    payouts_result = await session.execute(
+        select(SentinelEventDB).where(SentinelEventDB.payout_tx.isnot(None))
+    )
+    payouts = payouts_result.scalars().all()
+    spent = sum(float(p.payout_amount or 0) for p in payouts)
+    last_payout_info = None
+    if payouts:
+        last = max(payouts, key=lambda p: p.payout_timestamp or p.timestamp)
+        last_payout_info = {
+            "timestamp": (last.payout_timestamp or last.timestamp).isoformat(),
+            "amount": last.payout_amount,
+            "ngo_name": last.ngo_name,
+            "ngo_address": last.ngo_address,
+        }
+        if include_disaster_type:
+            last_payout_info["disaster_type"] = last.disaster_type
+    return payouts, spent, last_payout_info
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     logger.info("Universal Sentinel Backend Initialized")
     await init_db()
-    # Start background polling (it will check mode internally)
     asyncio.create_task(background_poller())
     yield
-    # Shutdown
     logger.info("Universal Sentinel Backend Shutdown")
+
 
 async def background_poller():
     """Background task to poll data sources in LIVE mode."""
-    global SOURCE_STATUS_CACHE
     while True:
         try:
-            # Only run in LIVE mode
             if settings.sentinel_mode != "LIVE":
                 await asyncio.sleep(60)
                 continue
-                
+
             logger.info("Running background poll...")
-            switchboard = IngestionSwitchboard()
-            result = switchboard.ingest()
-            
-            # Update source status cache from logs
+            result = IngestionSwitchboard().ingest()
+
             now = datetime.now(timezone.utc).isoformat()
+            source_counts = Counter(e.source for e in result.events)
             for log_text in result.logs:
                 log_lower = log_text.lower()
-                if "gdacs" in log_lower:
-                    SOURCE_STATUS_CACHE["gdacs"] = {
-                        "status": "ok" if "signal lost" not in log_lower else "error",
-                        "last_check": now,
-                        "message": log_text,
-                        "events": sum(1 for e in result.events if e.source == "gdacs"),
-                    }
-                elif "eonet" in log_lower:
-                    SOURCE_STATUS_CACHE["eonet"] = {
-                        "status": "ok" if "signal lost" not in log_lower else "error",
-                        "last_check": now,
-                        "message": log_text,
-                        "events": sum(1 for e in result.events if e.source == "eonet"),
-                    }
-                elif "nws" in log_lower:
-                    SOURCE_STATUS_CACHE["nws"] = {
-                        "status": "ok" if "signal lost" not in log_lower else "error",
-                        "last_check": now,
-                        "message": log_text,
-                        "events": sum(1 for e in result.events if e.source == "nws"),
-                    }
-            
-            # Only persist source status logs (not BACKGROUND DETECTED) to avoid spam
+                for src in ("gdacs", "eonet", "nws"):
+                    if src in log_lower:
+                        SOURCE_STATUS_CACHE[src] = {
+                            "status": "ok" if "signal lost" not in log_lower else "error",
+                            "last_check": now,
+                            "message": log_text,
+                            "events": source_counts.get(src, 0),
+                        }
+                        break
+
             async for session in get_session():
-                 # Only add source status logs (GDACS/EONET/NWS), not background detections
-                 for log_text in result.logs:
-                     if any(x in log_text.lower() for x in ["gdacs", "eonet", "nws", "signal lost", "quiet", "no warnings", "alerts"]):
-                         # Check if this exact log already exists in the last 5 minutes (dedupe)
-                         five_min_ago = datetime.now(timezone.utc) - timedelta(minutes=5)
-                         recent = await session.execute(
-                             select(SentinelLog).where(
-                                 SentinelLog.text == log_text,
-                                 SentinelLog.timestamp >= five_min_ago
-                             ).limit(1)
-                         )
-                         if not recent.scalars().first():
-                             session.add(SentinelLog(text=log_text, status="ok"))
-                 
-                 # Don't add BACKGROUND DETECTED logs - they're too noisy
-                 # Events are still cached in LIVE_EVENT_CACHE for UI
-                 for event in result.events:
-                     eid = _event_id(event)
-                     LIVE_EVENT_CACHE[eid] = _event_out(event, eid)
-                 
-                 await session.commit()
-                 
+                five_min_ago = datetime.now(timezone.utc) - timedelta(minutes=5)
+                for log_text in result.logs:
+                    if any(x in log_text.lower() for x in ("gdacs", "eonet", "nws", "signal lost", "quiet", "no warnings", "alerts")):
+                        recent = await session.execute(
+                            select(SentinelLog)
+                            .where(SentinelLog.text == log_text, SentinelLog.timestamp >= five_min_ago)
+                            .limit(1)
+                        )
+                        if not recent.scalars().first():
+                            session.add(SentinelLog(text=log_text, status="ok"))
+
+                for event in result.events:
+                    eid = _event_id(event)
+                    LIVE_EVENT_CACHE[eid] = _event_out(event, eid)
+                await session.commit()
+
         except Exception as e:
             logger.error(f"Background poll failed: {e}")
-        
-        await asyncio.sleep(60) # Poll every minute
+
+        await asyncio.sleep(60)
+
 
 app = FastAPI(title="Universal Sentinel API", lifespan=lifespan)
 
-# CORS - Allow specific origins for production and local development
-# Also allow all Vercel preview deployments (they have dynamic URLs)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://sentinel-sigma-five.vercel.app",
-        "https://sentinel-sigma-five.vercel.app/",  # With trailing slash
-        "http://localhost:5173",  # Keep for local dev
+        "https://sentinel-sigma-five.vercel.app/",
+        "http://localhost:5173",
     ],
-    allow_origin_regex=r"https://.*\.vercel\.app.*",  # Allow all Vercel preview/production URLs
+    allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.vercel\.app/?$",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["*"],
 )
 
+
 class SimulationRequest(BaseModel):
     scenario_type: Optional[str] = None
+
 
 class DecisionResponse(BaseModel):
     authorization: str  # "YES" or "NO"
@@ -143,15 +153,17 @@ class DecisionResponse(BaseModel):
     payout_amount_usdc: str
     tx_hash: Optional[str] = None
 
+
 class ProcessingResult(BaseModel):
     event: SourceEvent
     ai_decision: DecisionResponse
     status: str
 
+
 class PolicyConfig(BaseModel):
-    """Parametric policy configuration visible to users"""
+    """Parametric policy configuration visible to users."""
     max_payout_usdc: int = 10000
-    vault_balance_usdc: float = 10000
+    vault_balance_usdc: float = DEFAULT_INITIAL_VAULT_USDC
     triggers: dict = {
         "earthquake": {"min_magnitude": 6.5, "population_threshold": 50000},
         "fire": {"persistence_hours": 24, "thermal_anomaly": True},
@@ -160,231 +172,141 @@ class PolicyConfig(BaseModel):
     high_risk_zones: List[str] = ["Miami", "Tokyo", "Manila", "Houston", "New Orleans", "Tampa"]
     ai_confidence_threshold: int = 70
 
-# Global policy (in production, this would be on-chain or in DB)
+
 POLICY = PolicyConfig()
+
 
 @app.get("/status")
 async def get_status():
     async for session in get_session():
-        # Get last 50 logs from DB
-        result = await session.execute(select(SentinelLog).order_by(desc(SentinelLog.timestamp)).limit(50))
-        logs = result.scalars().all()
-        
-        # Calculate balance from actual payouts in database
-        payouts_result = await session.execute(
-            select(SentinelEventDB).where(SentinelEventDB.payout_tx.isnot(None))
-        )
-        payouts = payouts_result.scalars().all()
-        spent = sum(float(e.payout_amount or 0) for e in payouts)
-        
-        # Get last payout info for display
-        last_payout_info = None
-        if payouts:
-            last_payout = max(payouts, key=lambda p: p.payout_timestamp or p.timestamp)
-            last_payout_info = {
-                "timestamp": (last_payout.payout_timestamp or last_payout.timestamp).isoformat(),
-                "amount": last_payout.payout_amount,
-                "ngo_name": last_payout.ngo_name,
-                "ngo_address": last_payout.ngo_address,
-            }
-        
+        logs_res = await session.execute(select(SentinelLog).order_by(desc(SentinelLog.timestamp)).limit(50))
+        logs = logs_res.scalars().all()
+        _, spent, last_payout_info = await _get_payout_summary(session)
+
         return {
             "mode": settings.sentinel_mode,
-            "processing": False, # Todo: track active processing in DB or mem
+            "processing": False,
             "logs": [{"text": l.text, "status": l.status} for l in reversed(logs)],
-            "vault_balance": max(0, 10000 - spent),
+            "vault_balance": max(0.0, POLICY.vault_balance_usdc - spent),
             "last_payout": last_payout_info,
         }
 
+
 async def process_event_pipeline(event: SourceEvent):
-    """
-    Run the full pipeline: Observer -> Judge -> Vault
-    Disaster Detection -> AI Authorization (YES/NO) -> NGO Selection -> Blockchain Payout
-    """
+    """Run the full pipeline: Observer -> Judge -> Policy Guard -> Vault."""
     logger.info(f"Processing event: {event.description}")
-    
-    async for session in get_session():
-        session.add(SentinelLog(text=f"STEP 1: DISASTER DETECTED - {event.description}", status="warn"))
-        await session.commit()
+    await _append_logs((f"STEP 1: DISASTER DETECTED - {event.description}", "warn"))
 
-    # 1. AI Decision (Judge)
-    decision_data = get_ai_decision(event.disaster_type, event.raw, f"{event.location[0]}, {event.location[1]}")
-    
-    # Extract strict YES/NO authorization
-    authorization = str(decision_data.get("authorization", "NO")).strip().upper()
-    if authorization not in ("YES", "NO"):
-        logger.warning(f"Invalid authorization '{authorization}', defaulting to NO")
-        authorization = "NO"
-    
-    decision = DecisionResponse(
-        authorization=authorization,
-        decision=decision_data.get("decision", "DENY"),
-        confidence_score=float(decision_data.get("confidence_score", 0)),
-        reasoning=decision_data.get("reasoning", "No reasoning provided"),
-        payout_amount_usdc=str(decision_data.get("payout_amount_usdc", "0"))
+    # Compute remaining vault balance before authorizing payout
+    vault_balance = POLICY.vault_balance_usdc
+    async for session in get_session():
+        _, spent, _ = await _get_payout_summary(session)
+        vault_balance = max(0.0, POLICY.vault_balance_usdc - spent)
+
+    raw_decision = get_ai_decision(event.disaster_type, event.raw, f"{event.location[0]}, {event.location[1]}")
+    enforced = enforce_decision_policy(
+        raw_decision,
+        max_payout_usdc=POLICY.max_payout_usdc,
+        confidence_threshold=POLICY.ai_confidence_threshold,
+        vault_balance_usdc=vault_balance,
     )
-    
-    async for session in get_session():
-        session.add(SentinelLog(
-            text=f"STEP 2: AI AUTHORIZATION = {authorization} | Decision: {decision.decision} ({decision.confidence_score}% Confidence)", 
-            status="ok" if authorization == "YES" else "fail"
-        ))
-        session.add(SentinelLog(
-            text=f"AI REASONING: {decision.reasoning}", 
-            status="ok"
-        ))
-        await session.commit()
+    decision = DecisionResponse(**enforced)
+    authorization = decision.authorization
 
-    tx_hash = None
-    ngo_selected = None
-    
-    # Only proceed if authorization is explicit YES
-    if authorization == "YES" and decision.decision == "PAYOUT":
-        # 2. Select NGO Recipient
-        ngo_selected = ngo_manager.select_recipient(
-            disaster_type=event.disaster_type,
-            location=event.location,
-            severity=event.severity
+    await _append_logs(
+        (
+            f"STEP 2: AI AUTHORIZATION = {authorization} | Decision: {decision.decision} ({decision.confidence_score}% Confidence)",
+            "ok" if authorization == "YES" else "fail",
+        ),
+        (f"AI REASONING: {decision.reasoning}", "ok"),
+    )
+
+    if authorization != "YES" or decision.decision != "PAYOUT":
+        await _append_logs(
+            (f"STEP 3: AUTHORIZATION DENIED - No payout (Authorization: {authorization})", "fail")
         )
-        
-        if not ngo_selected:
-            async for session in get_session():
-                session.add(SentinelLog(
-                    text="STEP 3: NGO SELECTION FAILED - No verified NGO found for this disaster", 
-                    status="fail"
-                ))
-                await session.commit()
-            logger.error("No verified NGO found for disaster type: %s", event.disaster_type)
-            return ProcessingResult(event=event, ai_decision=decision, status="failed_no_ngo")
-        
-        # 3. Validate NGO address
-        is_valid, error_msg = ngo_manager.validate_address(ngo_selected.address)
-        if not is_valid:
-            async for session in get_session():
-                session.add(SentinelLog(
-                    text=f"STEP 3: ADDRESS VALIDATION FAILED - {error_msg}", 
-                    status="fail"
-                ))
-                await session.commit()
-            logger.error(f"Address validation failed: {error_msg}")
-            return ProcessingResult(event=event, ai_decision=decision, status="failed_validation")
-        
-        async for session in get_session():
-            session.add(SentinelLog(
-                text=f"STEP 3: NGO SELECTED - {ngo_selected.name}", 
-                status="ok"
-            ))
-            session.add(SentinelLog(
-                text=f"NGO ADDRESS: {ngo_selected.address}", 
-                status="ok"
-            ))
-            await session.commit()
-        
-        # 4. Execute Blockchain Transaction (Vault)
-        try:
-            async for session in get_session():
-                session.add(SentinelLog(text="STEP 4: INITIATING BLOCKCHAIN TRANSACTION...", status="warn"))
-                await session.commit()
+        return ProcessingResult(event=event, ai_decision=decision, status="completed")
 
-            # In MOCK mode, use mock transaction hash for demo safety
-            if settings.sentinel_mode == "MOCK":
-                tx_hash = "0x" + "e" * 64  # Mock hash for demo
-                async for session in get_session():
-                    session.add(SentinelLog(
-                        text="MOCK MODE: Transaction hash generated (not sent to blockchain)", 
-                        status="warn"
+    ngo_selected = ngo_manager.select_recipient(
+        disaster_type=event.disaster_type,
+        location=event.location,
+        severity=event.severity,
+    )
+    if not ngo_selected:
+        await _append_logs(
+            ("STEP 3: NGO SELECTION FAILED - No verified NGO found for this disaster", "fail")
+        )
+        logger.error("No verified NGO found for disaster type: %s", event.disaster_type)
+        return ProcessingResult(event=event, ai_decision=decision, status="failed_no_ngo")
+
+    is_valid, error_msg = ngo_manager.validate_address(ngo_selected.address)
+    if not is_valid:
+        await _append_logs((f"STEP 3: ADDRESS VALIDATION FAILED - {error_msg}", "fail"))
+        logger.error(f"Address validation failed: {error_msg}")
+        return ProcessingResult(event=event, ai_decision=decision, status="failed_validation")
+
+    await _append_logs(
+        (f"STEP 3: NGO SELECTED - {ngo_selected.name}", "ok"),
+        (f"NGO ADDRESS: {ngo_selected.address}", "ok"),
+    )
+
+    try:
+        await _append_logs(("STEP 4: INITIATING BLOCKCHAIN TRANSACTION...", "warn"))
+
+        if settings.sentinel_mode == "MOCK":
+            tx_hash = "0x" + "e" * 64
+            await _append_logs(("MOCK MODE: Transaction hash generated (not sent to blockchain)", "warn"))
+        else:
+            try:
+                blockchain_configured = (
+                    settings.sentinel_private_key
+                    and settings.rpc_url
+                    and settings.contract_address
+                    and settings.chain_id is not None
+                )
+                if not blockchain_configured:
+                    tx_hash = "0x" + "e" * 64
+                    await _append_logs((
+                        "LIVE MODE: Blockchain not fully configured (missing RPC_URL, CONTRACT_ADDRESS, or CHAIN_ID), using mock transaction",
+                        "warn",
                     ))
-                    await session.commit()
-            else:
-                # LIVE mode: Execute real blockchain transaction if configured
-                try:
-                    # Check if blockchain is fully configured
-                    blockchain_configured = (
-                        settings.sentinel_private_key and
-                        settings.rpc_url and
-                        settings.contract_address and
-                        settings.chain_id is not None
+                    logger.warning("Blockchain not fully configured, using mock transaction for safety")
+                else:
+                    await _append_logs(("EXECUTING REAL BLOCKCHAIN TRANSACTION...", "warn"))
+                    transactor = PayoutTransactor(
+                        rpc_url=settings.rpc_url,
+                        contract_address=settings.contract_address,
+                        chain_id=settings.chain_id,
                     )
-                    
-                    if not blockchain_configured:
-                        # Use mock transaction if blockchain not fully configured
-                        tx_hash = "0x" + "e" * 64
-                        async for session in get_session():
-                            session.add(SentinelLog(
-                                text="LIVE MODE: Blockchain not fully configured (missing RPC_URL, CONTRACT_ADDRESS, or CHAIN_ID), using mock transaction", 
-                                status="warn"
-                            ))
-                            await session.commit()
-                        logger.warning("Blockchain not fully configured, using mock transaction for safety")
-                    else:
-                        # Execute REAL blockchain transaction
-                        async for session in get_session():
-                            session.add(SentinelLog(
-                                text="EXECUTING REAL BLOCKCHAIN TRANSACTION...", 
-                                status="warn"
-                            ))
-                            await session.commit()
-                        
-                        transactor = PayoutTransactor(
-                            rpc_url=settings.rpc_url,
-                            contract_address=settings.contract_address,
-                            chain_id=settings.chain_id
-                        )
-                        
-                        # Convert USDC amount to units (assuming 6 decimals for USDC)
-                        amount_units = int(float(decision.payout_amount_usdc) * 1e6)
-                        
-                        tx_hash = transactor.send_payout(
-                            to_address=ngo_selected.address,
-                            amount_units=amount_units,
-                            reason=f"Disaster: {event.description[:100]}"  # Reason truncated for gas efficiency
-                        )
-                        
-                        if not tx_hash:
-                            raise ValueError("Transaction failed - no hash returned")
-                        
-                        async for session in get_session():
-                            session.add(SentinelLog(
-                                text=f"REAL BLOCKCHAIN TRANSACTION CONFIRMED: {tx_hash}", 
-                                status="ok"
-                            ))
-                            await session.commit()
-                        logger.info(f"Real blockchain transaction executed: {tx_hash}")
-                        
-                except Exception as tx_error:
-                    logger.error(f"Blockchain transaction error: {tx_error}")
-                    async for session in get_session():
-                        session.add(SentinelLog(
-                            text=f"BLOCKCHAIN TRANSACTION FAILED: {str(tx_error)}", 
-                            status="fail"
-                        ))
-                        await session.commit()
-                    return ProcessingResult(event=event, ai_decision=decision, status="failed_transaction")
-            
-            decision.tx_hash = tx_hash
-            payout_timestamp = datetime.now(timezone.utc)
-            
-            async for session in get_session():
-                # Enhanced logging with full NGO details
-                session.add(SentinelLog(
-                    text=f"STEP 5: PAYOUT COMPLETE - {decision.payout_amount_usdc} USDC", 
-                    status="ok"
-                ))
-                session.add(SentinelLog(
-                    text=f"NGO RECIPIENT: {ngo_selected.name} | Address: {ngo_selected.address}", 
-                    status="ok"
-                ))
-                session.add(SentinelLog(
-                    text=f"PAYOUT TIMESTAMP: {payout_timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}", 
-                    status="ok"
-                ))
-                session.add(SentinelLog(
-                    text=f"TRANSACTION HASH: {tx_hash}", 
-                    status="ok"
-                ))
-                
-                # Save event to DB with full NGO information
-                db_event = SentinelEventDB(
+                    amount_units = int(float(decision.payout_amount_usdc) * 1e6)
+                    tx_hash = transactor.send_payout(
+                        to_address=ngo_selected.address,
+                        amount_units=amount_units,
+                        reason=f"Disaster: {event.description[:100]}",
+                    )
+                    if not tx_hash:
+                        raise ValueError("Transaction failed - no hash returned")
+                    await _append_logs((f"REAL BLOCKCHAIN TRANSACTION CONFIRMED: {tx_hash}", "ok"))
+                    logger.info(f"Real blockchain transaction executed: {tx_hash}")
+            except Exception as tx_error:
+                logger.error(f"Blockchain transaction error: {tx_error}")
+                await _append_logs((f"BLOCKCHAIN TRANSACTION FAILED: {tx_error}", "fail"))
+                return ProcessingResult(event=event, ai_decision=decision, status="failed_transaction")
+
+        decision.tx_hash = tx_hash
+        payout_timestamp = datetime.now(timezone.utc)
+
+        async for session in get_session():
+            for text in (
+                f"STEP 5: PAYOUT COMPLETE - {decision.payout_amount_usdc} USDC",
+                f"NGO RECIPIENT: {ngo_selected.name} | Address: {ngo_selected.address}",
+                f"PAYOUT TIMESTAMP: {payout_timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+                f"TRANSACTION HASH: {tx_hash}",
+            ):
+                session.add(SentinelLog(text=text, status="ok"))
+
+            session.add(
+                SentinelEventDB(
                     external_id=event.raw.get("id", "unknown"),
                     disaster_type=event.disaster_type,
                     description=event.description,
@@ -399,54 +321,26 @@ async def process_event_pipeline(event: SourceEvent):
                     ngo_name=ngo_selected.name,
                     ngo_address=ngo_selected.address,
                     ngo_id=ngo_selected.id,
-                    payout_timestamp=payout_timestamp
+                    payout_timestamp=payout_timestamp,
                 )
-                session.add(db_event)
-                await session.commit()
-
-        except Exception as e:
-            logger.error(f"Payout error: {e}")
-            async for session in get_session():
-                 session.add(SentinelLog(text=f"PAYOUT FAILED: {str(e)}", status="fail"))
-                 await session.commit()
-            return ProcessingResult(event=event, ai_decision=decision, status="failed")
-
-    else:
-        async for session in get_session():
-            session.add(SentinelLog(
-                text=f"STEP 3: AUTHORIZATION DENIED - No payout (Authorization: {authorization})", 
-                status="fail"
-            ))
+            )
             await session.commit()
+
+    except Exception as e:
+        logger.error(f"Payout error: {e}")
+        await _append_logs((f"PAYOUT FAILED: {e}", "fail"))
+        return ProcessingResult(event=event, ai_decision=decision, status="failed")
 
     return ProcessingResult(event=event, ai_decision=decision, status="completed")
 
-_RE_SPACES = re.compile(r"\s+")
 
-def _norm(s: str) -> str:
-    return _RE_SPACES.sub(" ", (s or "").strip().lower())
+_norm = normalize_text
+_trigger_bucket = trigger_bucket
 
-def _trigger_bucket(disaster_type: str) -> str:
-    """
-    Map heterogeneous source types to a stable trigger bucket.
-    This prevents UI trigger mismatch (e.g. 'volcano'/'wildfires' -> 'fire').
-    """
-    t = _norm(disaster_type)
-    if any(k in t for k in ["earthquake", "quake", "eq", "seismic"]):
-        return "quake"
-    if any(k in t for k in ["wildfire", "wildfires", "fire", "volcano", "volcanoes", "thermal"]):
-        return "fire"
-    if any(k in t for k in ["hurricane", "cyclone", "typhoon", "storm", "tornado", "flood", "fl", "tsunami", "ts"]):
-        return "storm"
-    return "other"
 
 def _event_id(event: SourceEvent) -> str:
-    h = hashlib.sha1()
-    h.update(_norm(event.source).encode())
-    h.update(_norm(event.disaster_type).encode())
-    h.update(_norm(event.description).encode())
-    h.update(f"{event.location[0]:.4f},{event.location[1]:.4f}".encode())
-    return h.hexdigest()[:16]
+    return compute_event_id(event.source, event.disaster_type, event.description, event.location)
+
 
 def _event_out(event: SourceEvent, eid: str) -> dict:
     return {
@@ -457,8 +351,9 @@ def _event_out(event: SourceEvent, eid: str) -> dict:
         "location": [event.location[0], event.location[1]],
         "severity": event.severity,
         "raw": event.raw,
-        "bucket": _trigger_bucket(event.disaster_type),
+        "bucket": trigger_bucket(event.disaster_type),
     }
+
 
 class AnalyzeRequest(BaseModel):
     id: str
@@ -469,70 +364,40 @@ class AnalyzeRequest(BaseModel):
     raw: dict
     severity: Optional[str] = None
 
-@app.post("/simulate")
-async def simulate(req: SimulationRequest, background_tasks: BackgroundTasks):
-    async for session in get_session():
-        session.add(SentinelLog(text="SYSTEM: STARTING SCAN SEQUENCE...", status="ok"))
-        await session.commit()
 
-    switchboard = IngestionSwitchboard()
-    result = switchboard.ingest()
-    
-    # Filter
+@app.post("/simulate")
+async def simulate(req: SimulationRequest):
+    await _append_logs(("SYSTEM: STARTING SCAN SEQUENCE...", "ok"))
+    result = IngestionSwitchboard().ingest()
+
     events_to_process = result.events
     if req.scenario_type:
-        want = _norm(req.scenario_type)
-        # Support both stable buckets and raw source types
+        want = normalize_text(req.scenario_type)
         events_to_process = [
             e for e in result.events
-            if _trigger_bucket(e.disaster_type) == want or _norm(e.disaster_type) == want
+            if trigger_bucket(e.disaster_type) == want or normalize_text(e.disaster_type) == want
         ]
-        if not events_to_process:
-             # Fallback
-             if req.scenario_type == "quake":
-                 events_to_process = [e for e in result.events if _trigger_bucket(e.disaster_type) == "quake"]
-             elif req.scenario_type == "fire":
-                 events_to_process = [e for e in result.events if _trigger_bucket(e.disaster_type) == "fire"]
-             elif req.scenario_type == "storm":
-                 events_to_process = [e for e in result.events if _trigger_bucket(e.disaster_type) == "storm"]
 
-    # Log ingestion status
-    async for session in get_session():
-        for log in result.logs:
-            session.add(SentinelLog(text=log, status="ok"))
-        await session.commit()
+    if result.logs:
+        await _append_logs(*((log, "ok") for log in result.logs))
 
     if not events_to_process:
-        async for session in get_session():
-            session.add(SentinelLog(text="SCAN COMPLETE: NO ACTIONABLE EVENTS", status="warn"))
-            await session.commit()
+        await _append_logs(("SCAN COMPLETE: NO ACTIONABLE EVENTS", "warn"))
         return {"message": "No events found", "events": []}
 
-    results = []
-    for event in events_to_process:
-        res = await process_event_pipeline(event)
-        results.append(res)
-    
+    results = [await process_event_pipeline(event) for event in events_to_process]
     return {"message": "Scan complete", "results": results}
 
 
 @app.get("/live/ingest")
 async def live_ingest():
-    """
-    LIVE war-room endpoint: returns current source statuses + actionable events.
-    Frontend polls this to plot disasters in real time.
-    """
+    """LIVE war-room endpoint: returns current source statuses + actionable events."""
     if settings.sentinel_mode != "LIVE":
         raise HTTPException(status_code=400, detail="Not in LIVE mode")
 
-    switchboard = IngestionSwitchboard()
-    result = switchboard.ingest()
-
-    # persist logs
-    async for session in get_session():
-        for log in result.logs:
-            session.add(SentinelLog(text=log, status="ok"))
-        await session.commit()
+    result = IngestionSwitchboard().ingest()
+    if result.logs:
+        await _append_logs(*((log, "ok") for log in result.logs))
 
     events_out: list[dict] = []
     for ev in result.events:
@@ -546,10 +411,7 @@ async def live_ingest():
 
 @app.post("/analyze")
 async def analyze(req: AnalyzeRequest):
-    """
-    Analyze a selected live event via Gemini + (optional) payout.
-    Returns the same structure used by /simulate pipeline.
-    """
+    """Analyze a selected live event via Gemini + (optional) payout."""
     ev = SourceEvent(
         source=req.source,
         disaster_type=req.disaster_type,
@@ -564,57 +426,32 @@ async def analyze(req: AnalyzeRequest):
 
 @app.get("/statistics")
 async def get_statistics():
-    """
-    Get comprehensive statistics for the dashboard.
-    """
+    """Get comprehensive statistics for the dashboard."""
     async for session in get_session():
-        # Total events processed
-        total_events = await session.execute(select(func.count(SentinelEventDB.id)))
-        total_count = total_events.scalar() or 0
-        
-        # Total payouts (only events with payout_tx are actual payouts)
-        payouts_result = await session.execute(
-            select(SentinelEventDB).where(SentinelEventDB.payout_tx.isnot(None))
-        )
-        payout_list = payouts_result.scalars().all()
-        total_payouts = len(payout_list)
+        all_events = (await session.execute(select(SentinelEventDB))).scalars().all()
+        payout_list = [e for e in all_events if e.payout_tx is not None]
         total_amount = sum(float(p.payout_amount or 0) for p in payout_list)
-        
-        # Last payout information
+
         last_payout = None
         if payout_list:
-            # Get most recent payout by payout_timestamp or timestamp
-            last_payout_event = max(
-                payout_list,
-                key=lambda p: p.payout_timestamp or p.timestamp
-            )
+            last = max(payout_list, key=lambda p: p.payout_timestamp or p.timestamp)
             last_payout = {
-                "timestamp": (last_payout_event.payout_timestamp or last_payout_event.timestamp).isoformat(),
-                "amount": last_payout_event.payout_amount,
-                "ngo_name": last_payout_event.ngo_name,
-                "ngo_address": last_payout_event.ngo_address,
-                "disaster_type": last_payout_event.disaster_type,
+                "timestamp": (last.payout_timestamp or last.timestamp).isoformat(),
+                "amount": last.payout_amount,
+                "ngo_name": last.ngo_name,
+                "ngo_address": last.ngo_address,
+                "disaster_type": last.disaster_type,
             }
-        
-        # Events by type
-        events_by_type = {}
-        all_events_result = await session.execute(select(SentinelEventDB))
-        for event in all_events_result.scalars().all():
-            t = _trigger_bucket(event.disaster_type)
-            events_by_type[t] = events_by_type.get(t, 0) + 1
-        
-        # Uptime
+
+        events_by_type = dict(Counter(trigger_bucket(e.disaster_type) for e in all_events))
         uptime_seconds = (datetime.now(timezone.utc) - STARTUP_TIME).total_seconds()
-        
-        # Calculate vault balance (starting balance - total disbursed)
-        initial_vault_balance = 10000.0
-        vault_balance = max(0.0, initial_vault_balance - total_amount)
-        
+        initial_vault_balance = POLICY.vault_balance_usdc
+
         return {
-            "total_events_processed": total_count,
-            "total_payouts": total_payouts,
+            "total_events_processed": len(all_events),
+            "total_payouts": len(payout_list),
             "total_payout_amount": total_amount,
-            "vault_balance": vault_balance,
+            "vault_balance": max(0.0, initial_vault_balance - total_amount),
             "initial_vault_balance": initial_vault_balance,
             "events_by_type": events_by_type,
             "uptime_seconds": uptime_seconds,
@@ -626,17 +463,12 @@ async def get_statistics():
 
 @app.get("/history")
 async def get_history(limit: int = 20):
-    """
-    Get recent event history with AI decisions and payouts.
-    """
+    """Get recent event history with AI decisions and payouts."""
     async for session in get_session():
         result = await session.execute(
-            select(SentinelEventDB)
-            .order_by(desc(SentinelEventDB.timestamp))
-            .limit(limit)
+            select(SentinelEventDB).order_by(desc(SentinelEventDB.timestamp)).limit(limit)
         )
         events = result.scalars().all()
-        
         return {
             "events": [
                 {
@@ -653,8 +485,7 @@ async def get_history(limit: int = 20):
                     "payout_amount": e.payout_amount,
                     "ai_confidence": e.ai_confidence,
                     "ai_reasoning": e.ai_reasoning,
-                    "bucket": _trigger_bucket(e.disaster_type),
-                    # NGO information for transparency
+                    "bucket": trigger_bucket(e.disaster_type),
                     "ngo_name": e.ngo_name,
                     "ngo_address": e.ngo_address,
                     "ngo_id": e.ngo_id,
@@ -667,18 +498,12 @@ async def get_history(limit: int = 20):
 
 @app.get("/policy")
 async def get_policy():
-    """
-    Get current parametric policy configuration.
-    """
+    """Get current parametric policy configuration."""
     async for session in get_session():
-        payouts = await session.execute(
-            select(SentinelEventDB).where(SentinelEventDB.payout_tx != None)
-        )
-        spent = sum(float(e.payout_amount or 0) for e in payouts.scalars().all())
-        
+        _, spent, _ = await _get_payout_summary(session)
         return {
             "max_payout_usdc": POLICY.max_payout_usdc,
-            "vault_balance_usdc": max(0, POLICY.vault_balance_usdc - spent),
+            "vault_balance_usdc": max(0.0, POLICY.vault_balance_usdc - spent),
             "triggers": POLICY.triggers,
             "high_risk_zones": POLICY.high_risk_zones,
             "ai_confidence_threshold": POLICY.ai_confidence_threshold,
@@ -689,9 +514,7 @@ async def get_policy():
 
 @app.get("/sources/status")
 async def get_source_status():
-    """
-    Get real-time status of all data sources.
-    """
+    """Get real-time status of all data sources."""
     return {
         "sources": SOURCE_STATUS_CACHE,
         "mode": settings.sentinel_mode,
@@ -704,15 +527,15 @@ async def update_policy(
     max_payout: Optional[int] = None,
     confidence_threshold: Optional[int] = None,
 ):
-    """
-    Update policy parameters (demo-only, would be governance-controlled in prod).
-    """
-    global POLICY
+    """Update policy parameters (demo-only, would be governance-controlled in prod)."""
     if max_payout is not None:
+        if max_payout < 0:
+            raise HTTPException(status_code=400, detail="max_payout must be non-negative")
         POLICY.max_payout_usdc = max_payout
     if confidence_threshold is not None:
+        if not 0 <= confidence_threshold <= 100:
+            raise HTTPException(status_code=400, detail="confidence_threshold must be between 0 and 100")
         POLICY.ai_confidence_threshold = confidence_threshold
-    
     return {"status": "updated", "policy": POLICY.model_dump()}
 
 
@@ -722,33 +545,20 @@ class ModeToggleRequest(BaseModel):
 
 @app.post("/mode/toggle")
 async def toggle_mode(req: ModeToggleRequest):
-    """
-    Toggle between LIVE and MOCK modes at runtime.
-    Note: This is for demo purposes - in production, mode would be fixed.
-    """
-    from backend.config import Settings
-    import os
-    
+    """Toggle between LIVE and MOCK modes at runtime."""
     new_mode = req.mode.upper()
     if new_mode not in ("LIVE", "MOCK"):
         raise HTTPException(status_code=400, detail="Mode must be LIVE or MOCK")
-    
-    # Update the settings singleton
+
     global settings
-    # We need to recreate settings with new mode
     os.environ["SENTINEL_MODE"] = new_mode
-    
-    # Clear the lru_cache to reload settings
-    from backend.config import get_settings
     get_settings.cache_clear()
     settings = get_settings()
-    
     logger.info(f"Mode toggled to: {new_mode}")
-    
     return {
         "status": "success",
         "mode": settings.sentinel_mode,
-        "message": f"Switched to {new_mode} mode"
+        "message": f"Switched to {new_mode} mode",
     }
 
 
@@ -760,9 +570,7 @@ async def get_mode():
 
 @app.get("/ngos")
 async def list_ngos():
-    """
-    List all verified NGOs.
-    """
+    """List all verified NGOs."""
     ngos = ngo_manager.list_all_verified()
     return {
         "ngos": [
@@ -788,65 +596,19 @@ class EligibleNGOsRequest(BaseModel):
 
 @app.post("/ngos/eligible")
 async def get_eligible_ngos(req: EligibleNGOsRequest):
-    """
-    Get all eligible NGOs for a specific disaster.
-    Used by LIVE mode pop-up to show potential recipients.
-    """
-    lat, lon = req.location[0], req.location[1]
-    disaster_type = req.disaster_type
-    
-    # Get all verified NGOs
-    all_ngos = ngo_manager.list_all_verified()
-    
-    # Filter by disaster type support
-    eligible = []
-    for ngo in all_ngos:
-        disaster_lower = disaster_type.lower()
-        supports_type = any(
-            dt.lower() in disaster_lower or disaster_lower in dt.lower()
-            for dt in ngo.disaster_types
-        )
-        
-        if supports_type:
-            # Determine if region matches (using internal helper)
-            # Simple region mapping
-            if 10 <= lat <= 50 and 100 <= lon <= 150:
-                region = "asia"
-            elif 25 <= lat <= 50 and -130 <= lon <= -65:
-                region = "north_america"
-            elif 25 <= lat <= 50 and -100 <= lon <= -70:
-                region = "us"
-            elif -50 <= lat <= 50 and -180 <= lon <= 180:
-                region = "pacific"
-            else:
-                region = "global"
-            region_match = region in ngo.regions or "global" in ngo.regions
-            
-            eligible.append({
-                "id": ngo.id,
-                "name": ngo.name,
-                "address": ngo.address,
-                "disaster_types": ngo.disaster_types,
-                "regions": ngo.regions,
-                "description": ngo.description,
-                "region_match": region_match,
-                "is_ingo": "international" in ngo.name.lower() or "global" in ngo.regions,
-            })
-    
-    # Select the one that would be chosen (for transparency)
-    selected = ngo_manager.select_recipient(
-        disaster_type=disaster_type,
-        location=(lat, lon),
-        severity=req.severity
+    """Get all eligible NGOs for a specific disaster."""
+    eligible, selected = ngo_manager.get_eligible(
+        disaster_type=req.disaster_type,
+        location=(req.location[0], req.location[1]),
+        severity=req.severity,
     )
-    
     return {
         "eligible": eligible,
         "selected": {
             "id": selected.id,
             "name": selected.name,
             "address": selected.address,
-            "reason": f"Selected based on region match and disaster type support"
+            "reason": "Selected based on region match and disaster type support",
         } if selected else None,
         "total_eligible": len(eligible),
     }

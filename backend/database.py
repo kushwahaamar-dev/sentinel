@@ -1,6 +1,6 @@
-from typing import Optional, List
+from typing import Optional
 from datetime import datetime
-from sqlmodel import Field, SQLModel, create_engine, Session, select
+from sqlmodel import Field, SQLModel
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 

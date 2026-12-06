@@ -1,14 +1,18 @@
-"""
-NGO Verification and Selection Manager
-Handles pre-verified NGO wallets and recipient selection logic.
+"""NGO Verification and Selection Manager.
+
+Handles pre-verified NGO wallets, O(1) address lookup, and deterministic recipient selection.
 """
 import json
 import logging
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import re
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, FrozenSet, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+_ETH_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
 
 @dataclass
 class NGO:
@@ -20,155 +24,182 @@ class NGO:
     regions: List[str]
     description: str
 
+
 class NGOManager:
     """Manages pre-verified NGO wallets and selection logic."""
-    
+
     def __init__(self, ngos_path: Optional[Path] = None):
         self.ngos_path = ngos_path or Path(__file__).resolve().parent.parent / "data" / "ngos.json"
         self._ngos: List[NGO] = []
+        self._by_address: Dict[str, NGO] = {}
+        self._verified_addrs: FrozenSet[str] = frozenset()
+        self._verified: Tuple[NGO, ...] = ()
+        self._verified_index: Tuple[Tuple[NGO, Tuple[str, ...], FrozenSet[str]], ...] = ()
+        self._select_cache: Dict[Tuple[str, str], Optional[NGO]] = {}
         self._load_ngos()
-    
+
     def _load_ngos(self) -> None:
-        """Load NGOs from JSON file."""
+        """Load NGOs from JSON file and build lookup indexes."""
         try:
             if not self.ngos_path.exists():
                 logger.warning(f"NGO file not found at {self.ngos_path}, using empty list")
-                self._ngos = []
+                self._rebuild_indexes([])
                 return
-            
+
             with open(self.ngos_path, "r") as f:
                 data = json.load(f)
-            
-            self._ngos = [
+
+            ngos = [
                 NGO(
                     id=item["id"],
                     name=item["name"],
                     address=item["address"],
-                    verified=item.get("verified", False),
+                    verified=bool(item.get("verified", False)),
                     disaster_types=item.get("disaster_types", []),
                     regions=item.get("regions", []),
                     description=item.get("description", ""),
                 )
                 for item in data
             ]
+            self._rebuild_indexes(ngos)
             logger.info(f"Loaded {len(self._ngos)} NGOs from {self.ngos_path}")
         except Exception as e:
             logger.error(f"Failed to load NGOs: {e}")
-            self._ngos = []
-    
+            self._rebuild_indexes([])
+
+    def _rebuild_indexes(self, ngos: List[NGO]) -> None:
+        self._ngos = ngos
+        self._by_address = {ngo.address.lower(): ngo for ngo in ngos}
+        verified = tuple(ngo for ngo in ngos if ngo.verified)
+        self._verified = verified
+        self._verified_addrs = frozenset(ngo.address.lower() for ngo in verified)
+        self._verified_index = tuple(
+            (ngo, tuple(dt.lower() for dt in ngo.disaster_types if dt), frozenset(ngo.regions))
+            for ngo in verified
+        )
+        self._select_cache.clear()
+
     def is_verified(self, address: str) -> bool:
-        """Check if an address belongs to a verified NGO."""
-        address_lower = address.lower()
-        for ngo in self._ngos:
-            if ngo.verified and ngo.address.lower() == address_lower:
+        """O(1) check if an address belongs to a verified NGO."""
+        return address.lower() in self._verified_addrs
+
+    def get_ngo_by_address(self, address: str) -> Optional[NGO]:
+        """O(1) lookup of NGO by wallet address."""
+        return self._by_address.get(address.lower())
+
+    @staticmethod
+    def _matches_disaster(disaster_lower: str, ngo_types: Tuple[str, ...]) -> bool:
+        for dt in ngo_types:
+            if dt in disaster_lower or disaster_lower in dt:
                 return True
         return False
-    
-    def get_ngo_by_address(self, address: str) -> Optional[NGO]:
-        """Get NGO by wallet address."""
-        address_lower = address.lower()
-        for ngo in self._ngos:
-            if ngo.address.lower() == address_lower:
-                return ngo
-        return None
-    
+
     def select_recipient(
-        self, 
-        disaster_type: str, 
+        self,
+        disaster_type: str,
         location: Tuple[float, float],
-        severity: Optional[str] = None
+        severity: Optional[str] = None,
     ) -> Optional[NGO]:
+        """Select the most appropriate verified NGO for a disaster.
+
+        Selection priority:
+        1. Must be verified and support `disaster_type` (non-empty)
+        2. Prefer region-specific NGOs matching `location`
+        3. Fall back to global NGOs
+        4. Last resort: first matching verified NGO
         """
-        Select the most appropriate NGO for a given disaster.
-        
-        Selection logic:
-        1. Must be verified
-        2. Must support the disaster type
-        3. Prefer region-specific NGOs if location matches
-        4. Fall back to global NGOs
-        """
-        lat, lon = location
-        disaster_lower = disaster_type.lower()
-        
-        # Determine region from coordinates
-        region = self._get_region(lat, lon)
-        
-        # Filter: verified + supports disaster type
-        candidates = [
-            ngo for ngo in self._ngos
-            if ngo.verified and any(
-                dt.lower() in disaster_lower or disaster_lower in dt.lower()
-                for dt in ngo.disaster_types
-            )
-        ]
-        
-        if not candidates:
-            logger.warning(f"No verified NGOs found for disaster type: {disaster_type}")
+        disaster_lower = (disaster_type or "").strip().lower()
+        if not disaster_lower:
             return None
-        
-        # Prefer region-specific NGOs
-        region_candidates = [
-            ngo for ngo in candidates
-            if region in ngo.regions or "global" in ngo.regions
-        ]
-        
-        if region_candidates:
-            # Return first region match (in production, could use more sophisticated ranking)
-            selected = region_candidates[0]
-            logger.info(f"Selected NGO: {selected.name} (region match: {region})")
-            return selected
-        
-        # Fallback to any global NGO
-        global_ngos = [ngo for ngo in candidates if "global" in ngo.regions]
-        if global_ngos:
-            selected = global_ngos[0]
-            logger.info(f"Selected NGO: {selected.name} (global fallback)")
-            return selected
-        
-        # Last resort: any candidate
-        selected = candidates[0]
-        logger.info(f"Selected NGO: {selected.name} (any available)")
+
+        region = self._get_region(location[0], location[1])
+        cache_key = (disaster_lower, region)
+        if cache_key in self._select_cache:
+            return self._select_cache[cache_key]
+
+        first_match: Optional[NGO] = None
+        global_match: Optional[NGO] = None
+        region_match: Optional[NGO] = None
+
+        for ngo, ngo_types, regions in self._verified_index:
+            if not self._matches_disaster(disaster_lower, ngo_types):
+                continue
+            if first_match is None:
+                first_match = ngo
+            if region != "global" and region in regions:
+                region_match = ngo
+                break
+            if global_match is None and "global" in regions:
+                global_match = ngo
+
+        selected = region_match or global_match or first_match
+        if selected is None:
+            logger.warning(f"No verified NGOs found for disaster type: {disaster_type}")
+        else:
+            logger.info(f"Selected NGO: {selected.name} (region: {region})")
+
+        self._select_cache[cache_key] = selected
         return selected
-    
+
+    def get_eligible(
+        self,
+        disaster_type: str,
+        location: Tuple[float, float],
+        severity: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, object]], Optional[NGO]]:
+        """Return all verified NGOs eligible for a disaster plus the selected recipient."""
+        disaster_lower = (disaster_type or "").strip().lower()
+        if not disaster_lower:
+            return [], None
+
+        region = self._get_region(location[0], location[1])
+        eligible: List[Dict[str, object]] = []
+        for ngo, ngo_types, regions in self._verified_index:
+            if not self._matches_disaster(disaster_lower, ngo_types):
+                continue
+            eligible.append({
+                "id": ngo.id,
+                "name": ngo.name,
+                "address": ngo.address,
+                "disaster_types": ngo.disaster_types,
+                "regions": ngo.regions,
+                "description": ngo.description,
+                "region_match": (region in regions) or ("global" in regions),
+                "is_ingo": "international" in ngo.name.lower() or "global" in regions,
+            })
+
+        selected = self.select_recipient(disaster_type, location, severity)
+        return eligible, selected
+
     def _get_region(self, lat: float, lon: float) -> str:
-        """Determine region from coordinates."""
-        # Simple region mapping (can be enhanced)
+        """Determine region from coordinates (narrower boxes checked before broader ones)."""
         if 10 <= lat <= 50 and 100 <= lon <= 150:
             return "asia"
-        elif 25 <= lat <= 50 and -130 <= lon <= -65:
-            return "north_america"
-        elif 25 <= lat <= 50 and -100 <= lon <= -70:
+        if 25 <= lat <= 50 and -100 <= lon <= -70:
             return "us"
-        elif -50 <= lat <= 50 and -180 <= lon <= 180:
+        if 25 <= lat <= 50 and -130 <= lon <= -65:
+            return "north_america"
+        if -50 <= lat <= 50 and -180 <= lon <= 180:
             return "pacific"
         return "global"
-    
+
     def validate_address(self, address: str) -> Tuple[bool, Optional[str]]:
-        """
-        Validate Ethereum address format and verification status.
-        Returns (is_valid, error_message)
-        """
+        """Validate Ethereum address format and verification status."""
         if not address:
             return False, "Address is empty"
-        
-        # Basic Ethereum address validation (0x + 40 hex chars)
-        address = address.strip()
-        if not address.startswith("0x"):
+
+        addr = address.strip()
+        if not addr.startswith("0x"):
             return False, "Address must start with 0x"
-        
-        if len(address) != 42:
-            return False, f"Address must be 42 characters (got {len(address)})"
-        
-        try:
-            int(address[2:], 16)  # Check if hex
-        except ValueError:
+        if len(addr) != 42:
+            return False, f"Address must be 42 characters (got {len(addr)})"
+        if not _ETH_ADDR_RE.match(addr):
             return False, "Address contains invalid hex characters"
-        
-        if not self.is_verified(address):
-            return False, f"Address {address} is not a verified NGO wallet"
-        
+        if not self.is_verified(addr):
+            return False, f"Address {addr} is not a verified NGO wallet"
+
         return True, None
-    
+
     def list_all_verified(self) -> List[NGO]:
         """Get all verified NGOs."""
-        return [ngo for ngo in self._ngos if ngo.verified]
+        return list(self._verified)

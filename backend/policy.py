@@ -1,0 +1,122 @@
+"""Pure-Python parametric policy, authorization, and event classification logic.
+
+Zero external dependencies so core safety invariants can be verified directly
+with unit/property tests and formal models.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from functools import lru_cache
+from typing import Any, Dict, Tuple
+
+DEFAULT_INITIAL_VAULT_USDC = 10_000.0
+DEFAULT_MAX_PAYOUT_USDC = 10_000
+DEFAULT_CONFIDENCE_THRESHOLD = 70
+
+_RE_SPACES = re.compile(r"\s+")
+_BUCKET_QUAKE_RE = re.compile(r"earthquake|quake|seismic|\beq\b")
+_BUCKET_FIRE_RE = re.compile(r"wildfires?|fire|volcano(?:es)?|thermal")
+_BUCKET_STORM_RE = re.compile(r"hurricane|cyclone|typhoon|storm|tornado|flood|tsunami|\bfl\b|\bts\b")
+_VERCEL_ORIGIN_RE = re.compile(r"^https://[a-zA-Z0-9-]+\.vercel\.app/?$")
+
+
+def normalize_text(s: str) -> str:
+    return _RE_SPACES.sub(" ", (s or "").strip().casefold())
+
+
+@lru_cache(maxsize=512)
+def trigger_bucket(disaster_type: str) -> str:
+    """Map heterogeneous source types to a stable trigger bucket."""
+    t = normalize_text(disaster_type)
+    if _BUCKET_QUAKE_RE.search(t):
+        return "quake"
+    if _BUCKET_FIRE_RE.search(t):
+        return "fire"
+    if _BUCKET_STORM_RE.search(t):
+        return "storm"
+    return "other"
+
+
+def compute_event_id(source: str, disaster_type: str, description: str, location: Tuple[float, float]) -> str:
+    h = hashlib.sha1()
+    h.update(normalize_text(source).encode())
+    h.update(normalize_text(disaster_type).encode())
+    h.update(normalize_text(description).encode())
+    h.update(f"{location[0]:.4f},{location[1]:.4f}".encode())
+    return h.hexdigest()[:16]
+
+
+def is_allowed_cors_origin(origin: str) -> bool:
+    """Check whether an HTTP Origin header is permitted by Sentinel's CORS policy."""
+    if origin in {
+        "https://sentinel-sigma-five.vercel.app",
+        "https://sentinel-sigma-five.vercel.app/",
+        "http://localhost:5173",
+    }:
+        return True
+    return bool(_VERCEL_ORIGIN_RE.match(origin))
+
+
+def sanitize_api_url(url: str) -> str:
+    """Strip trailing slashes to prevent double-slash API URLs."""
+    return re.sub(r"/+$", "", (url or "").strip())
+
+
+def enforce_decision_policy(
+    raw_decision: Dict[str, Any],
+    *,
+    max_payout_usdc: float = DEFAULT_MAX_PAYOUT_USDC,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    vault_balance_usdc: float | None = None,
+) -> Dict[str, Any]:
+    """Fail-closed enforcement of AI decision authorization, confidence, and payout caps.
+
+    Guarantees:
+    - authorization is strictly "YES" or "NO" (any other value -> "NO").
+    - decision is "PAYOUT" iff authorization == "YES", else "DENY".
+    - confidence_score is finite and clamped to [0, 100]; if < confidence_threshold, denied.
+    - payout_amount_usdc is finite, >= 0, <= max_payout_usdc, and <= vault_balance_usdc (if given).
+    - If denied (or effective payout <= 0), authorization="NO", decision="DENY", payout_amount_usdc="0".
+    """
+    auth = str(raw_decision.get("authorization", "")).strip().upper()
+    try:
+        confidence = float(raw_decision.get("confidence_score", 0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    if not math.isfinite(confidence):
+        confidence = 0.0
+    confidence = max(0.0, min(100.0, confidence))
+
+    try:
+        payout = float(raw_decision.get("payout_amount_usdc", 0))
+    except (TypeError, ValueError):
+        payout = 0.0
+    if not math.isfinite(payout) or payout < 0.0:
+        payout = 0.0
+
+    reasoning = str(raw_decision.get("reasoning", "No reasoning provided"))
+
+    cap = max(0.0, float(max_payout_usdc))
+    if vault_balance_usdc is not None:
+        cap = min(cap, max(0.0, float(vault_balance_usdc)))
+
+    if auth != "YES" or confidence < confidence_threshold or payout <= 0.0 or cap <= 0.0:
+        return {
+            "authorization": "NO",
+            "decision": "DENY",
+            "confidence_score": confidence,
+            "reasoning": reasoning,
+            "payout_amount_usdc": "0",
+        }
+
+    bounded_payout = min(payout, cap)
+    payout_str = str(int(bounded_payout)) if bounded_payout.is_integer() else f"{bounded_payout:.2f}"
+    return {
+        "authorization": "YES",
+        "decision": "PAYOUT",
+        "confidence_score": confidence,
+        "reasoning": reasoning,
+        "payout_amount_usdc": payout_str,
+    }

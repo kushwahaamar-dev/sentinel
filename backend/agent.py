@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 import google.generativeai as genai
 
 from backend.config import get_settings
+from backend.policy import enforce_decision_policy
 
 logger = logging.getLogger(__name__)
 
@@ -137,23 +138,7 @@ def get_ai_decision(disaster_type: str, raw_data: Dict[str, Any], location: str)
             text = text[:-3]
             
         parsed = json.loads(text)
-        
-        # Enforce strict YES/NO authorization
-        auth = str(parsed.get("authorization", "")).strip().upper()
-        if auth not in ("YES", "NO"):
-            logger.warning(f"Invalid authorization value: '{auth}', defaulting to NO")
-            auth = "NO"
-        
-        # Ensure decision matches authorization
-        decision = "PAYOUT" if auth == "YES" else "DENY"
-        parsed["authorization"] = auth
-        parsed["decision"] = decision
-        
-        # If authorization is NO, ensure payout is 0
-        if auth == "NO":
-            parsed["payout_amount_usdc"] = "0"
-        
-        return parsed
+        return enforce_decision_policy(parsed)
     except Exception as exc:
         logger.error("Gemini JSON parse error: %s; response=%s", exc, response.text)
         return _intelligent_fallback(disaster_type, raw_data, location)
@@ -168,8 +153,7 @@ def _intelligent_fallback(disaster_type: str, raw_data: Dict[str, Any], location
     severity = str(raw_data.get("severity", raw_data.get("alert_level", ""))).lower()
     
     # Check for high-severity indicators
-    is_red_alert = severity in ["red", "severe", "extreme", "warning"]
-    is_orange_alert = severity in ["orange", "moderate", "watch"]
+    is_red_alert = severity in ("red", "severe", "extreme", "warning")
     
     # Earthquake analysis
     if "quake" in dt_lower or "earthquake" in dt_lower or "eq" in dt_lower:

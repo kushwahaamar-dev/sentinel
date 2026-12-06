@@ -35,7 +35,7 @@ const NODES = [
 ];
 
 export function GlobeView({ events, userLocation, onEventClick }: Props) {
-  const globeRef = useRef<GlobeMethods | null>(null);
+  const globeRef = useRef<GlobeMethods | undefined>(undefined);
   const containerRef = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(false);
   const [dimensions, setDimensions] = useState({ width: 900, height: 600 });
@@ -131,12 +131,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
 
   const customLayerData = [...events];
 
-  const handleObjectClick = (obj: any) => {
-      // Find the event matching this object
-      // Since we pass the event object as 'd' to customLayerData, it is 'obj' here?
-      // No, react-globe.gl onCustomLayerClick passes (obj, event)
-  }
-
   return (
     <div ref={containerRef} className="glass h-full w-full overflow-hidden rounded-3xl border border-white/5 shadow-2xl relative">
         {!mounted && <div className="absolute inset-0 flex items-center justify-center text-neon animate-pulse">INITIALIZING OPTICS...</div>}
@@ -212,7 +206,7 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
             const geometry = new THREE.CylinderGeometry(0.2, 0.2, 8, 8);
             geometry.translate(0, 4, 0); // Shift up so it sits on surface
             const material = new THREE.MeshBasicMaterial({ 
-                color: colorMap[d.type], 
+                color: colorMap[d.type as SentinelEvent["type"]], 
                 transparent: true, 
                 opacity: 0.6,
                 blending: THREE.AdditiveBlending 

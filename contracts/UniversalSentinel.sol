@@ -21,12 +21,18 @@ contract UniversalSentinel {
     event RiskOfficerUpdated(address indexed newOfficer);
     event PayoutExecuted(address indexed to, uint256 amount, string reason);
     event Funded(address indexed from, uint256 amount);
+    event EmergencySwept(address indexed to, uint256 amount);
 
     error Unauthorized();
     error AmountTooHigh();
     error TransferFailed();
+    error ZeroAddress();
+    error ZeroAmount();
 
     constructor(address asset_, address treasury_, address officer_, uint256 maxPayout_) {
+        if (asset_ == address(0) || treasury_ == address(0) || officer_ == address(0)) {
+            revert ZeroAddress();
+        }
         asset = IERC20(asset_);
         treasury = treasury_;
         riskOfficer = officer_;
@@ -38,29 +44,39 @@ contract UniversalSentinel {
         _;
     }
 
-    function setRiskOfficer(address newOfficer) external {
+    modifier onlyTreasury() {
         if (msg.sender != treasury) revert Unauthorized();
+        _;
+    }
+
+    function setRiskOfficer(address newOfficer) external onlyTreasury {
+        if (newOfficer == address(0)) revert ZeroAddress();
         riskOfficer = newOfficer;
         emit RiskOfficerUpdated(newOfficer);
     }
 
     /// @notice Fund the vault from caller into contract custody.
     function fund(uint256 amount) external {
+        if (amount == 0) revert ZeroAmount();
         if (!asset.transferFrom(msg.sender, address(this), amount)) revert TransferFailed();
         emit Funded(msg.sender, amount);
     }
 
     /// @notice Execute a payout to `to`. Capped by `maxPayout`.
     function disbursePayout(address to, uint256 amount, string calldata reason) external onlyRiskOfficer {
+        if (to == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
         if (amount > maxPayout) revert AmountTooHigh();
         if (!asset.transfer(to, amount)) revert TransferFailed();
         emit PayoutExecuted(to, amount, reason);
     }
 
     /// @notice Emergency sweep by treasury if needed.
-    function emergencySweep(uint256 amount, address to) external {
-        if (msg.sender != treasury) revert Unauthorized();
+    function emergencySweep(uint256 amount, address to) external onlyTreasury {
+        if (to == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
         if (!asset.transfer(to, amount)) revert TransferFailed();
+        emit EmergencySwept(to, amount);
     }
 
     function currentBalance() external view returns (uint256) {

@@ -1,6 +1,8 @@
 import json
 import logging
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +14,15 @@ import httpx
 from backend.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+
+_NWS_ALERT_RE = re.compile(
+    r"warning|watch|evac|hurricane|tornado|tropical storm|storm surge|severe thunderstorm|flash flood",
+    re.IGNORECASE,
+)
+_NWS_POINT_RE = re.compile(
+    r"warning|watch|evac|hurricane|tornado|tropical storm|storm surge",
+    re.IGNORECASE,
+)
 
 GDACS_RSS_URL = "https://www.gdacs.org/xml/rss.xml"
 EONET_URL = "https://eonet.gsfc.nasa.gov/api/v3/events"
@@ -195,13 +206,18 @@ class IngestionSwitchboard:
             geometries = event.get("geometry", [])
             if not geometries:
                 continue
-                
-            # Get the most recent geometry update
-            latest_geom = max(geometries, key=lambda g: _parse_iso8601(g.get("date", "")) or datetime.min.replace(tzinfo=timezone.utc))
-            latest_ts = _parse_iso8601(latest_geom.get("date", ""))
-            
-            # Include events updated within the last 7 days (more inclusive)
-            if not latest_ts or latest_ts < week_ago:
+
+            # Single-pass max to avoid parsing each ISO8601 timestamp twice
+            latest_geom = None
+            latest_ts = None
+            for geom in geometries:
+                ts = _parse_iso8601(geom.get("date", ""))
+                if ts is not None and (latest_ts is None or ts > latest_ts):
+                    latest_ts = ts
+                    latest_geom = geom
+
+            # Include events updated within the last 7 days
+            if latest_geom is None or latest_ts is None or latest_ts < week_ago:
                 continue
 
             coords = latest_geom.get("coordinates", [])
@@ -272,136 +288,110 @@ class IngestionSwitchboard:
             status = f"OWM: {len(events)} alerts" if events else "OWM: No warnings"
         return events, status
 
+    @staticmethod
+    def _parse_nws_feature(
+        feat: Dict[str, Any],
+        default_loc: Tuple[float, float],
+        pattern: re.Pattern[str],
+        check_severity: bool,
+    ) -> Optional[SourceEvent]:
+        props = (feat or {}).get("properties", {}) or {}
+        headline = (props.get("headline") or props.get("event") or "").strip()
+        description = (props.get("description") or "").strip()
+        instruction = (props.get("instruction") or "").strip()
+        severity = (props.get("severity") or "").strip()
+        severity_lower = severity.lower()
+        sender = (props.get("senderName") or "NWS").strip()
+
+        hay = f"{headline} {description} {instruction}"
+        if not (pattern.search(hay) or (check_severity and severity_lower in ("extreme", "severe"))):
+            return None
+
+        lat, lon = default_loc
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type")
+        if gtype == "Point":
+            coords = geom.get("coordinates")
+            if coords and len(coords) >= 2:
+                lat, lon = float(coords[1]), float(coords[0])
+        elif gtype == "Polygon":
+            rings = geom.get("coordinates")
+            if rings and rings[0]:
+                ring = rings[0]
+                lon = sum(c[0] for c in ring) / len(ring)
+                lat = sum(c[1] for c in ring) / len(ring)
+
+        return SourceEvent(
+            source="nws",
+            disaster_type="storm",
+            description=headline or description or "NWS Alert",
+            location=(lat, lon),
+            raw={
+                "sender_name": sender,
+                "headline": headline,
+                "severity": severity_lower if check_severity else severity,
+                "description": description,
+                "instruction": instruction,
+                "areaDesc": props.get("areaDesc"),
+                "id": props.get("id"),
+                "web": props.get("web"),
+            },
+            severity=(severity_lower if check_severity else severity) or headline,
+        )
+
     def fetch_nws(self) -> Tuple[List[SourceEvent], str]:
         """
         FREE replacement for OWM alerts: NOAA/NWS active alerts (US-only).
         First tries global active alerts, then falls back to point-specific queries.
         """
         events: List[SourceEvent] = []
-        failures = 0
-        last_exc: Optional[Exception] = None
-        
-        # First, try to get all active alerts (more comprehensive)
+        default_loc = (HIGH_RISK_ZONES_US[0]["lat"], HIGH_RISK_ZONES_US[0]["lon"])
+
         try:
             payload = _get_json_with_retries(
                 self.client,
                 NWS_ALERTS_URL,
                 name="NWS",
-                params={},  # No point parameter = get all active alerts
+                params={},
                 headers={"Accept": "application/geo+json, application/json;q=0.9"},
                 retries=2,
             )
-            
-            features = payload.get("features", []) or []
-            # Filter for significant alerts only (warnings, watches, not just advisories)
-            for feat in features:
-                props = (feat or {}).get("properties", {}) or {}
-                headline = (props.get("headline") or props.get("event") or "").strip()
-                description = (props.get("description") or "").strip()
-                instruction = (props.get("instruction") or "").strip()
-                severity = (props.get("severity") or "").strip().lower()
-                sender = (props.get("senderName") or "NWS").strip()
-                
-                # Get location from geometry if available
-                geom = feat.get("geometry", {})
-                coords = None
-                if geom and geom.get("type") == "Point":
-                    coords = geom.get("coordinates", [])
-                elif geom and geom.get("type") == "Polygon":
-                    # Use centroid of polygon
-                    rings = geom.get("coordinates", [])
-                    if rings and rings[0]:
-                        coords = [sum(c[0] for c in rings[0]) / len(rings[0]), 
-                                 sum(c[1] for c in rings[0]) / len(rings[0])]
 
-                hay = f"{headline} {description} {instruction}".lower()
-                # Focus on warnings and watches (more significant than advisories)
-                if any(k in hay for k in ["warning", "watch", "evac", "evacu", "hurricane", "tornado", "tropical storm", "storm surge", "severe thunderstorm", "flash flood"]) or severity in ["extreme", "severe"]:
-                    if coords:
-                        lat, lon = float(coords[1]), float(coords[0])
-                    else:
-                        # Fallback: use first high-risk zone if no coordinates
-                        lat, lon = HIGH_RISK_ZONES_US[0]["lat"], HIGH_RISK_ZONES_US[0]["lon"]
-                    
-                    events.append(
-                        SourceEvent(
-                            source="nws",
-                            disaster_type="storm",
-                            description=headline or description or "NWS Alert",
-                            location=(lat, lon),
-                            raw={
-                                "sender_name": sender,
-                                "headline": headline,
-                                "severity": severity,
-                                "description": description,
-                                "instruction": instruction,
-                                "areaDesc": props.get("areaDesc"),
-                                "id": props.get("id"),
-                                "web": props.get("web"),
-                            },
-                            severity=severity or headline,
-                        )
-                    )
-            
-            # Limit to top 20 most significant alerts to avoid spam
-            events = events[:20]
+            for feat in payload.get("features", []) or []:
+                ev = self._parse_nws_feature(feat, default_loc, _NWS_ALERT_RE, check_severity=True)
+                if ev is not None:
+                    events.append(ev)
+                    if len(events) >= 20:
+                        break
+
             status = f"NWS: {len(events)} significant alerts" if events else "NWS: No warnings"
-            
+            return events, status
         except Exception as exc:
             logger.warning("NWS global fetch failed, trying point-specific: %s", exc)
             last_exc = exc
-            failures += 1
-            
-            # Fallback to point-specific queries
-            for zone in HIGH_RISK_ZONES_US:
-                try:
-                    payload = _get_json_with_retries(
-                        self.client,
-                        NWS_ALERTS_URL,
-                        name="NWS",
-                        params={"point": f'{zone["lat"]},{zone["lon"]}'},
-                        headers={"Accept": "application/geo+json, application/json;q=0.9"},
-                        retries=1,
-                    )
-                    
-                    features = payload.get("features", []) or []
-                    for feat in features:
-                        props = (feat or {}).get("properties", {}) or {}
-                        headline = (props.get("headline") or props.get("event") or "").strip()
-                        description = (props.get("description") or "").strip()
-                        instruction = (props.get("instruction") or "").strip()
-                        severity = (props.get("severity") or "").strip()
-                        sender = (props.get("senderName") or "NWS").strip()
 
-                        hay = f"{headline} {description} {instruction}".lower()
-                        if any(k in hay for k in ["warning", "watch", "evac", "evacu", "hurricane", "tornado", "tropical storm", "storm surge"]):
-                            events.append(
-                                SourceEvent(
-                                    source="nws",
-                                    disaster_type="storm",
-                                    description=headline or description or "NWS Alert",
-                                    location=(zone["lat"], zone["lon"]),
-                                    raw={
-                                        "sender_name": sender,
-                                        "headline": headline,
-                                        "severity": severity,
-                                        "description": description,
-                                        "instruction": instruction,
-                                        "areaDesc": props.get("areaDesc"),
-                                        "id": props.get("id"),
-                                        "web": props.get("web"),
-                                    },
-                                    severity=severity or headline,
-                                )
-                            )
-                except Exception:
-                    continue
+        for zone in HIGH_RISK_ZONES_US:
+            try:
+                payload = _get_json_with_retries(
+                    self.client,
+                    NWS_ALERTS_URL,
+                    name="NWS",
+                    params={"point": f'{zone["lat"]},{zone["lon"]}'},
+                    headers={"Accept": "application/geo+json, application/json;q=0.9"},
+                    retries=1,
+                )
+                zone_loc = (zone["lat"], zone["lon"])
+                for feat in payload.get("features", []) or []:
+                    ev = self._parse_nws_feature(feat, zone_loc, _NWS_POINT_RE, check_severity=False)
+                    if ev is not None:
+                        events.append(ev)
+            except Exception:
+                continue
 
-            if failures and not events:
-                status = _http_status_label("NWS", last_exc) if last_exc else "NWS: Signal Lost"
-            else:
-                status = f"NWS: {len(events)} alerts" if events else "NWS: No warnings"
-
+        if not events:
+            status = _http_status_label("NWS", last_exc)
+        else:
+            status = f"NWS: {len(events)} alerts"
         return events, status
 
     def load_mock_scenarios(self, path: Path) -> Tuple[List[SourceEvent], str]:
@@ -438,14 +428,15 @@ class IngestionSwitchboard:
         events: List[SourceEvent] = []
         logs: List[str] = []
 
-        gdacs_events, gdacs_status = self.fetch_gdacs()
-        eonet_events, eonet_status = self.fetch_eonet()
-        nws_events, nws_status = self.fetch_nws()
-
-        events.extend(gdacs_events)
-        events.extend(eonet_events)
-        events.extend(nws_events)
-        logs.extend([gdacs_status, eonet_status, nws_status])
+        # Fetch all 3 live feeds concurrently to avoid serialized network latency
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_gdacs = pool.submit(self.fetch_gdacs)
+            f_eonet = pool.submit(self.fetch_eonet)
+            f_nws = pool.submit(self.fetch_nws)
+            for fut in (f_gdacs, f_eonet, f_nws):
+                src_events, src_status = fut.result()
+                events.extend(src_events)
+                logs.append(src_status)
 
         return IngestionResult(mode="LIVE", events=events, logs=logs)
 
