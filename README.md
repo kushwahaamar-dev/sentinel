@@ -398,3 +398,13 @@ TRANSACTION HASH: [hash]
 ---
 
 **Built for Hackathons | Production-Ready Architecture | Zero-Delay Humanitarian Aid**
+
+## Running the checks
+
+```bash
+pip install -r requirements-dev.txt
+PYTHONPATH=. python -m pytest tests
+python verify/invariants.py
+```
+
+`verify/invariants.py` uses the Z3 solver to check the core logic.
