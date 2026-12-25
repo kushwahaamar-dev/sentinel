@@ -13,8 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements-dev.txt
-      - run: python -m pytest -q tests
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -p no:pytest_anchorpy -q tests
         env:
           PYTHONPATH: .
       - run: python verify/invariants.py
