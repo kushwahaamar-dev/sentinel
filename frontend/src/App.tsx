@@ -13,6 +13,7 @@ import { ModeToggle } from "./components/ModeToggle";
 import { ToastContainer, createToast, ToastType } from "./components/Toast";
 import { DisasterAlert } from "./components/DisasterAlert";
 import { soundEngine } from "./utils/sounds";
+import { mergeLogs, EMPTY_CURSOR, LogCursor } from "./utils/mergeLogs";
 import { ShieldCheck, Loader2, ExternalLink, RefreshCw } from "lucide-react";
 
 type SentinelEvent = {
@@ -515,27 +516,19 @@ export default function App() {
 
   // Poll for logs regularly to show NGO info and other backend logs (only new ones)
   useEffect(() => {
-    let lastLogCount = 0;
-    
+    let cursor: LogCursor = EMPTY_CURSOR;
+
     const pollLogs = async () => {
       try {
         const res = await fetch(`${API_URL}/status`);
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.logs) && data.logs.length > 0) {
-            // Only add new logs (logs that appeared since last poll)
-            const newLogs = data.logs.slice(lastLogCount);
-            lastLogCount = data.logs.length;
-            
-            if (newLogs.length > 0) {
-              setLogs(prev => {
-                const existing = new Set(prev.map(l => l.text));
-                const uniqueNewLogs = newLogs
-                  .filter((l: any) => !existing.has(l.text))
-                  .map((l: any) => ({ text: l.text, status: l.status || "ok" }));
-                return [...prev, ...uniqueNewLogs].slice(-30); // Keep last 30 logs
-              });
-            }
+            // /status returns a sliding window of the latest rows, so mergeLogs tracks ids
+            // (falling back to counts on backends that send none) instead of array length.
+            const before = cursor;
+            cursor = mergeLogs([], data.logs, before).cursor;
+            setLogs(prev => mergeLogs(prev, data.logs, before).logs);
           }
         }
       } catch (e) {
