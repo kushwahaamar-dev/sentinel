@@ -19,12 +19,14 @@ from backend.policy import (
     DEFAULT_INITIAL_VAULT_USDC,
     compute_event_id,
     enforce_decision_policy,
+    feed_event_key,
     normalize_text,
     trigger_bucket,
+    usdc_to_units,
 )
 from backend.services.ingestion import IngestionSwitchboard, SourceEvent
 from backend.services.ngo_manager import NGOManager
-from backend.services.onchain import PayoutTransactor
+from backend.services.onchain import PayoutNotBroadcast, PayoutOutcomeUnknown, PayoutReverted, PayoutTransactor
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -32,7 +34,9 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 ngo_manager = NGOManager()
 
-LIVE_EVENT_CACHE: dict[str, dict] = {}
+# Events this server ingested, by event key. Real payouts only run on these.
+LIVE_EVENT_CACHE: dict[str, SourceEvent] = {}
+MAX_REMEMBERED_EVENTS = 2000
 SOURCE_STATUS_CACHE: dict[str, dict] = {
     "gdacs": {"status": "unknown", "last_check": None, "events": 0},
     "eonet": {"status": "unknown", "last_check": None, "events": 0},
@@ -115,8 +119,7 @@ async def background_poller():
                             session.add(SentinelLog(text=log_text, status="ok"))
 
                 for event in result.events:
-                    eid = _event_id(event)
-                    LIVE_EVENT_CACHE[eid] = _event_out(event, eid)
+                    _remember_event(event)
                 await session.commit()
 
         except Exception as e:
@@ -198,7 +201,8 @@ async def process_event_pipeline(event: SourceEvent, allow_real_tx: bool = False
 
     Real transactions are only sent when allow_real_tx is set (admin callers).
     One lock covers the vault balance read through the recorded payout, so
-    concurrent events cannot both pass the balance check.
+    concurrent events in this process cannot both pass the balance check; the
+    ledger insert enforces the same limit in the database for other processes.
     """
     async with payout_guard.payout_lock():
         return await _run_pipeline(event, allow_real_tx)
@@ -215,30 +219,78 @@ def _real_tx_possible(allow_real_tx: bool) -> bool:
     )
 
 
+def _mock_reason(allow_real_tx: bool) -> str:
+    if settings.sentinel_mode == "MOCK":
+        return "MOCK MODE: Transaction hash generated (not sent to blockchain)"
+    if not allow_real_tx:
+        return "LIVE MODE: no admin token on this request, using mock transaction"
+    return "LIVE MODE: Blockchain not fully configured (missing RPC_URL, CONTRACT_ADDRESS, or CHAIN_ID), using mock transaction"
+
+
+def _withheld(event: SourceEvent, status: str, detail: str) -> ProcessingResult:
+    decision = DecisionResponse(
+        authorization="NO",
+        decision="DENY",
+        confidence_score=0,
+        reasoning=f"Payout withheld: {detail}",
+        payout_amount_usdc="0",
+    )
+    return ProcessingResult(event=event, ai_decision=decision, status=status)
+
+
+def _event_row_fields(event: SourceEvent, decision: DecisionResponse, ngo) -> dict:
+    return {
+        "external_id": str(event.raw.get("id") or "unknown"),
+        "disaster_type": event.disaster_type,
+        "description": event.description,
+        "lat": event.location[0],
+        "lon": event.location[1],
+        "severity": event.severity,
+        "ai_confidence": int(decision.confidence_score),
+        "ai_reasoning": decision.reasoning,
+        "ngo_name": ngo.name,
+        "ngo_address": ngo.address,
+        "ngo_id": ngo.id,
+    }
+
+
 async def _run_pipeline(event: SourceEvent, allow_real_tx: bool):
     logger.info(f"Processing event: {event.description}")
     await _append_logs((f"STEP 1: DISASTER DETECTED - {event.description}", "warn"))
 
-    if _real_tx_possible(allow_real_tx):
-        blocked = await payout_guard.payout_block_reason(_event_id(event))
+    real = _real_tx_possible(allow_real_tx)
+    event_key, stable = _event_identity(event)
+
+    if real and not settings.ledger_persistent:
+        await _append_logs(("STEP 2: PAYOUT REFUSED - SENTINEL_LEDGER_PERSISTENT is not set", "fail"))
+        return _withheld(event, "payout_refused_storage_not_persistent", "the payout ledger is not on storage marked persistent")
+
+    if real:
+        blocked = await payout_guard.payout_block_reason(
+            event_key,
+            stable=stable,
+            bucket=trigger_bucket(event.disaster_type),
+            lat=event.location[0],
+            lon=event.location[1],
+            disaster_type=event.disaster_type,
+            description=event.description,
+        )
         if blocked:
             await _append_logs((f"STEP 2: PAYOUT WITHHELD ({blocked}) - see payout ledger", "fail"))
-            held = DecisionResponse(
-                authorization="NO",
-                decision="DENY",
-                confidence_score=0,
-                reasoning=f"Payout withheld: {blocked}",
-                payout_amount_usdc="0",
-            )
-            return ProcessingResult(event=event, ai_decision=held, status=blocked)
+            return _withheld(event, blocked, blocked)
 
-    # Compute remaining vault balance before authorizing payout
-    vault_balance = POLICY.vault_balance_usdc
-    async for session in get_session():
-        _, spent, _ = await _get_payout_summary(session)
-        vault_balance = max(0.0, POLICY.vault_balance_usdc - spent)
+    # Remaining vault balance before authorizing payout. Real payouts ignore mock rows.
+    if real:
+        vault_balance = await payout_guard.real_vault_balance_usdc(POLICY.vault_balance_usdc)
+    else:
+        vault_balance = POLICY.vault_balance_usdc
+        async for session in get_session():
+            _, spent, _ = await _get_payout_summary(session)
+            vault_balance = max(0.0, POLICY.vault_balance_usdc - spent)
 
-    raw_decision = get_ai_decision(event.disaster_type, event.raw, f"{event.location[0]}, {event.location[1]}")
+    raw_decision = await asyncio.to_thread(
+        get_ai_decision, event.disaster_type, event.raw, f"{event.location[0]}, {event.location[1]}"
+    )
     enforced = enforce_decision_policy(
         raw_decision,
         max_payout_usdc=POLICY.max_payout_usdc,
@@ -288,98 +340,18 @@ async def _run_pipeline(event: SourceEvent, allow_real_tx: bool):
     try:
         await _append_logs(("STEP 4: INITIATING BLOCKCHAIN TRANSACTION...", "warn"))
 
-        if settings.sentinel_mode == "MOCK":
-            tx_hash = "0x" + "e" * 64
-            await _append_logs(("MOCK MODE: Transaction hash generated (not sent to blockchain)", "warn"))
+        if real:
+            outcome = await _send_real_payout(event, event_key, decision, ngo_selected)
+            if isinstance(outcome, ProcessingResult):
+                return outcome
+            tx_hash = outcome
         else:
-            try:
-                blockchain_configured = (
-                    settings.sentinel_private_key
-                    and settings.rpc_url
-                    and settings.contract_address
-                    and settings.chain_id is not None
-                )
-                if not allow_real_tx:
-                    tx_hash = "0x" + "e" * 64
-                    await _append_logs(("LIVE MODE: no admin token on this request, using mock transaction", "warn"))
-                elif not blockchain_configured:
-                    tx_hash = "0x" + "e" * 64
-                    await _append_logs((
-                        "LIVE MODE: Blockchain not fully configured (missing RPC_URL, CONTRACT_ADDRESS, or CHAIN_ID), using mock transaction",
-                        "warn",
-                    ))
-                    logger.warning("Blockchain not fully configured, using mock transaction for safety")
-                else:
-                    await _append_logs(("EXECUTING REAL BLOCKCHAIN TRANSACTION...", "warn"))
-                    transactor = PayoutTransactor(
-                        rpc_url=settings.rpc_url,
-                        contract_address=settings.contract_address,
-                        chain_id=settings.chain_id,
-                    )
-                    amount_units = int(float(decision.payout_amount_usdc) * 1e6)
-                    intent_id = await payout_guard.begin_intent(
-                        _event_id(event), decision.payout_amount_usdc, ngo_selected.address
-                    )
-                    try:
-                        tx_hash = transactor.send_payout(
-                            to_address=ngo_selected.address,
-                            amount_units=amount_units,
-                            reason=f"Disaster: {event.description[:100]}",
-                        )
-                    except Exception as send_error:
-                        raise payout_guard.PayoutOutcomeUnknown(str(send_error)) from send_error
-                    if not tx_hash:
-                        raise payout_guard.PayoutOutcomeUnknown("no tx hash returned")
-                    try:
-                        await payout_guard.mark_sent(intent_id, tx_hash)
-                    except Exception as ledger_error:
-                        logger.critical("Payout SENT (%s) but ledger update failed: %s", tx_hash, ledger_error)
-                    await _append_logs((f"REAL BLOCKCHAIN TRANSACTION CONFIRMED: {tx_hash}", "ok"))
-                    logger.info(f"Real blockchain transaction executed: {tx_hash}")
-            except payout_guard.PayoutOutcomeUnknown as unknown:
-                logger.critical("Payout outcome unknown for event %s: %s", _event_id(event), unknown)
-                await _append_logs((
-                    f"PAYOUT OUTCOME UNKNOWN ({unknown}). Real payouts are halted until an operator checks the chain.",
-                    "fail",
-                ))
-                return ProcessingResult(event=event, ai_decision=decision, status="payout_pending_review")
-            except Exception as tx_error:
-                logger.error(f"Blockchain transaction error: {tx_error}")
-                await _append_logs((f"BLOCKCHAIN TRANSACTION FAILED: {tx_error}", "fail"))
-                return ProcessingResult(event=event, ai_decision=decision, status="failed_transaction")
+            tx_hash = payout_guard.MOCK_TX
+            await _append_logs((_mock_reason(allow_real_tx), "warn"))
+            await _record_mock_payout(event, decision, ngo_selected)
 
         decision.tx_hash = tx_hash
-        payout_timestamp = datetime.now(timezone.utc)
-
-        async for session in get_session():
-            for text in (
-                f"STEP 5: PAYOUT COMPLETE - {decision.payout_amount_usdc} USDC",
-                f"NGO RECIPIENT: {ngo_selected.name} | Address: {ngo_selected.address}",
-                f"PAYOUT TIMESTAMP: {payout_timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-                f"TRANSACTION HASH: {tx_hash}",
-            ):
-                session.add(SentinelLog(text=text, status="ok"))
-
-            session.add(
-                SentinelEventDB(
-                    external_id=event.raw.get("id", "unknown"),
-                    disaster_type=event.disaster_type,
-                    description=event.description,
-                    lat=event.location[0],
-                    lon=event.location[1],
-                    severity=event.severity,
-                    processed=True,
-                    payout_tx=tx_hash,
-                    payout_amount=decision.payout_amount_usdc,
-                    ai_confidence=int(decision.confidence_score),
-                    ai_reasoning=decision.reasoning,
-                    ngo_name=ngo_selected.name,
-                    ngo_address=ngo_selected.address,
-                    ngo_id=ngo_selected.id,
-                    payout_timestamp=payout_timestamp,
-                )
-            )
-            await session.commit()
+        await _log_payout_complete(decision, ngo_selected, tx_hash)
 
     except Exception as e:
         logger.error(f"Payout error: {e}")
@@ -389,12 +361,178 @@ async def _run_pipeline(event: SourceEvent, allow_real_tx: bool):
     return ProcessingResult(event=event, ai_decision=decision, status="completed")
 
 
+async def _record_mock_payout(event: SourceEvent, decision: DecisionResponse, ngo) -> None:
+    """Show a mock payout on the dashboard. The same event is recorded once."""
+    fields = _event_row_fields(event, decision, ngo)
+    async for session in get_session():
+        already = await session.execute(
+            select(SentinelEventDB.id)
+            .where(
+                SentinelEventDB.payout_tx == payout_guard.MOCK_TX,
+                SentinelEventDB.external_id == fields["external_id"],
+                SentinelEventDB.description == fields["description"],
+            )
+            .limit(1)
+        )
+        if already.first() is None:
+            session.add(
+                SentinelEventDB(
+                    **fields,
+                    processed=True,
+                    payout_tx=payout_guard.MOCK_TX,
+                    payout_amount=decision.payout_amount_usdc,
+                    payout_timestamp=datetime.now(timezone.utc),
+                )
+            )
+            await session.commit()
+
+
+async def _log_payout_complete(decision: DecisionResponse, ngo, tx_hash: str) -> None:
+    """Dashboard log lines. The payout is already final; a failure here must not undo or hide it."""
+    try:
+        await _append_logs(
+            (f"STEP 5: PAYOUT COMPLETE - {decision.payout_amount_usdc} USDC", "ok"),
+            (f"NGO RECIPIENT: {ngo.name} | Address: {ngo.address}", "ok"),
+            (f"PAYOUT TIMESTAMP: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}", "ok"),
+            (f"TRANSACTION HASH: {tx_hash}", "ok"),
+        )
+    except Exception as exc:
+        logger.error("Could not write payout log lines for %s: %s", tx_hash, exc)
+
+
+async def _send_real_payout(event: SourceEvent, event_key: str, decision: DecisionResponse, ngo):
+    """Reserve, broadcast, wait for the receipt, record. Returns the tx hash, or a ProcessingResult if it did not complete.
+
+    A payout is only treated as not paid when we know that (nothing was
+    broadcast, or the transaction reverted). Anything unclear stays pending in
+    the ledger, counts as spent, and halts real payouts until an operator
+    resolves it.
+    """
+
+    def outcome(status: str) -> ProcessingResult:
+        return ProcessingResult(event=event, ai_decision=decision, status=status)
+
+    async def pending(detail: str) -> ProcessingResult:
+        logger.critical("Payout outcome unknown for event %s: %s", event_key, detail)
+        await _append_logs((
+            f"PAYOUT OUTCOME UNKNOWN ({detail}). Real payouts are halted until an operator checks the chain.",
+            "fail",
+        ))
+        return outcome("payout_pending_review")
+
+    try:
+        amount_units = usdc_to_units(decision.payout_amount_usdc)
+        intent_id = await payout_guard.begin_intent(
+            event_key,
+            amount_usdc=decision.payout_amount_usdc,
+            amount_units=amount_units,
+            to_address=ngo.address,
+            bucket=trigger_bucket(event.disaster_type),
+            lat=event.location[0],
+            lon=event.location[1],
+            event_fields=_event_row_fields(event, decision, ngo),
+            vault_usdc=POLICY.vault_balance_usdc,
+        )
+    except payout_guard.PayoutRefused as refused:
+        await _append_logs((f"STEP 4: PAYOUT WITHHELD ({refused})", "fail"))
+        return outcome(str(refused))
+    except Exception as exc:
+        logger.error("Could not reserve payout: %s", exc)
+        await _append_logs((f"BLOCKCHAIN TRANSACTION FAILED: {exc}", "fail"))
+        return outcome("failed_transaction")
+
+    await _append_logs(("EXECUTING REAL BLOCKCHAIN TRANSACTION...", "warn"))
+
+    async def not_paid(note: str, detail: str) -> ProcessingResult:
+        await payout_guard.mark_failed(intent_id, note)
+        await _append_logs((f"BLOCKCHAIN TRANSACTION FAILED: {detail}", "fail"))
+        return outcome("failed_transaction")
+
+    try:
+        transactor = await asyncio.to_thread(
+            PayoutTransactor,
+            rpc_url=settings.rpc_url,
+            contract_address=settings.contract_address,
+            chain_id=settings.chain_id,
+        )
+    except Exception as exc:
+        return await not_paid(f"transactor setup failed: {exc}", str(exc))
+
+    try:
+        tx_hash = await asyncio.to_thread(
+            transactor.broadcast_payout,
+            to_address=ngo.address,
+            amount_units=amount_units,
+            reason=f"Disaster: {event.description[:100]}",
+        )
+        if not tx_hash:
+            raise PayoutOutcomeUnknown("no tx hash returned")
+    except PayoutNotBroadcast as exc:
+        return await not_paid(f"not broadcast: {exc}", str(exc))
+    except Exception as exc:
+        known_hash = getattr(exc, "tx_hash", None)
+        if known_hash:
+            await _record_broadcast_quietly(intent_id, known_hash)
+        return await pending(str(exc))
+
+    await _record_broadcast_quietly(intent_id, tx_hash)
+
+    try:
+        await asyncio.to_thread(transactor.wait_for_receipt, tx_hash)
+    except PayoutReverted:
+        return await not_paid(f"reverted: {tx_hash}", f"transaction {tx_hash} reverted")
+    except Exception as exc:
+        return await pending(f"{exc} (tx {tx_hash})")
+
+    for attempt in range(3):
+        try:
+            await payout_guard.finalize_sent(intent_id, tx_hash)
+            break
+        except payout_guard.ResolveRefused as exc:
+            return await pending(f"ledger changed underneath the payout: {exc} (tx {tx_hash})")
+        except Exception as exc:
+            logger.critical("Payout %s is on chain but the ledger update failed (attempt %s): %s", tx_hash, attempt + 1, exc)
+            await asyncio.sleep(0.2 * (attempt + 1))
+    else:
+        return await pending(f"paid on chain but not recorded (tx {tx_hash})")
+
+    await _append_logs((f"REAL BLOCKCHAIN TRANSACTION CONFIRMED: {tx_hash}", "ok"))
+    logger.info(f"Real blockchain transaction confirmed: {tx_hash}")
+    return tx_hash
+
+
+async def _record_broadcast_quietly(intent_id: int, tx_hash: str) -> None:
+    try:
+        await payout_guard.record_broadcast(intent_id, tx_hash)
+    except Exception as exc:
+        logger.error("Could not store tx hash %s on the pending payout: %s", tx_hash, exc)
+
+
 _norm = normalize_text
 _trigger_bucket = trigger_bucket
 
 
+def _event_identity(event: SourceEvent) -> Tuple[str, bool]:
+    """(key, stable). The key is source plus the feed's own event id. Without a
+    feed id it falls back to a hash of the text, which is not stable."""
+    key = feed_event_key(event.source, event.raw)
+    if key:
+        return key, True
+    return "content:" + compute_event_id(event.source, event.disaster_type, event.description, event.location), False
+
+
 def _event_id(event: SourceEvent) -> str:
-    return compute_event_id(event.source, event.disaster_type, event.description, event.location)
+    return _event_identity(event)[0]
+
+
+def _remember_event(event: SourceEvent) -> str:
+    """Keep an event the server ingested itself, so real payouts can find it by id."""
+    eid = _event_id(event)
+    LIVE_EVENT_CACHE.pop(eid, None)
+    LIVE_EVENT_CACHE[eid] = event
+    while len(LIVE_EVENT_CACHE) > MAX_REMEMBERED_EVENTS:
+        LIVE_EVENT_CACHE.pop(next(iter(LIVE_EVENT_CACHE)))
+    return eid
 
 
 def _event_out(event: SourceEvent, eid: str) -> dict:
@@ -456,10 +594,7 @@ async def live_ingest():
 
     events_out: list[dict] = []
     for ev in result.events:
-        eid = _event_id(ev)
-        out = _event_out(ev, eid)
-        LIVE_EVENT_CACHE[eid] = out
-        events_out.append(out)
+        events_out.append(_event_out(ev, _remember_event(ev)))
 
     return {"mode": result.mode, "logs": result.logs, "events": events_out}
 
@@ -467,14 +602,23 @@ async def live_ingest():
 @app.post("/analyze")
 async def analyze(req: AnalyzeRequest, is_admin: bool = Depends(payout_guard.optional_admin)):
     """Analyze a selected live event via Gemini + (optional) payout."""
-    ev = SourceEvent(
-        source=req.source,
-        disaster_type=req.disaster_type,
-        description=req.description,
-        location=(req.location[0], req.location[1]),
-        raw=req.raw,
-        severity=req.severity,
-    )
+    if is_admin and _real_tx_possible(True):
+        # Real money only moves for events this server ingested; nothing in the body is trusted.
+        ev = LIVE_EVENT_CACHE.get(req.id)
+        if ev is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Unknown event id. Real payouts only run on events this server has ingested (see /live/ingest).",
+            )
+    else:
+        ev = SourceEvent(
+            source=req.source,
+            disaster_type=req.disaster_type,
+            description=req.description,
+            location=(req.location[0], req.location[1]),
+            raw=req.raw,
+            severity=req.severity,
+        )
     res = await process_event_pipeline(ev, allow_real_tx=is_admin)
     return {"result": res}
 
@@ -581,6 +725,54 @@ async def get_source_status():
 async def pending_payouts():
     """Real payouts whose outcome is unknown; they halt further real payouts."""
     return {"pending": await payout_guard.list_pending()}
+
+
+class ResolveRequest(BaseModel):
+    event_id: str
+    outcome: str  # "sent" or "not_sent"
+    tx_hash: Optional[str] = None
+
+
+@app.post("/payouts/resolve", dependencies=[Depends(payout_guard.require_admin)])
+async def resolve_payout(req: ResolveRequest):
+    """Close a pending payout after checking the chain: sent (tx hash required) or not sent.
+
+    A payout that is already sent is never changed.
+    """
+    if req.outcome == "sent" and not req.tx_hash:
+        raise HTTPException(status_code=400, detail="tx_hash is required when outcome is 'sent'")
+    if req.outcome == "not_sent" and req.tx_hash:
+        raise HTTPException(status_code=400, detail="tx_hash must be empty when outcome is 'not_sent'")
+    if req.outcome not in ("sent", "not_sent"):
+        raise HTTPException(status_code=400, detail="outcome must be 'sent' or 'not_sent'")
+    try:
+        async with payout_guard.payout_lock():
+            await payout_guard.resolve_intent(req.event_id, req.tx_hash if req.outcome == "sent" else None)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="No such pending payout")
+    except payout_guard.ResolveRefused as refused:
+        raise HTTPException(status_code=409, detail=str(refused))
+    return {"status": "resolved", "event_id": req.event_id, "outcome": req.outcome}
+
+
+@app.get("/payouts/held", dependencies=[Depends(payout_guard.require_admin)])
+async def held_payouts():
+    """Events waiting for an admin to confirm them before any real payout."""
+    return {"held": await payout_guard.list_held()}
+
+
+class ConfirmHoldRequest(BaseModel):
+    event_key: str
+
+
+@app.post("/payouts/held/confirm", dependencies=[Depends(payout_guard.require_admin)])
+async def confirm_held_payout(req: ConfirmHoldRequest):
+    """Allow one held event to be paid on its next real run. Does not send anything itself."""
+    try:
+        await payout_guard.confirm_hold(req.event_key)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="No such held event")
+    return {"status": "confirmed", "event_key": req.event_key}
 
 
 @app.post("/policy/update", dependencies=[Depends(payout_guard.require_admin)])

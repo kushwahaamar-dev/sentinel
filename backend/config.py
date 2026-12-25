@@ -19,6 +19,15 @@ class Settings(BaseSettings):
         alias="ETHERSCAN_BASE_URL",
         description="Used to build clickable payout links.",
     )
+    sentinel_admin_token: Optional[str] = Field(
+        default=None, alias="SENTINEL_ADMIN_TOKEN", description="Unlocks admin routes and real payouts."
+    )
+    ledger_persistent: bool = Field(
+        default=False,
+        alias="SENTINEL_LEDGER_PERSISTENT",
+        description="Operator promise that the database file survives restarts and redeploys. Real payouts are refused without it.",
+    )
+    db_path: str = Field(default="sentinel.db", alias="SENTINEL_DB_PATH", description="SQLite file for logs and the payout ledger.")
     # Blockchain configuration (optional - if not set, uses mock transactions)
     rpc_url: Optional[str] = Field(default=None, alias="RPC_URL", description="Ethereum RPC endpoint (e.g., Sepolia testnet)")
     contract_address: Optional[str] = Field(default=None, alias="CONTRACT_ADDRESS", description="UniversalSentinel contract address")
@@ -41,3 +50,17 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached settings instance."""
     return Settings()
+
+
+def get_admin_token() -> Optional[str]:
+    """The admin token from the environment or .env, trimmed. Read fresh so a changed value takes effect.
+
+    None means admin actions are disabled (fail closed), including when the
+    settings cannot be loaded at all.
+    """
+    try:
+        token = Settings().sentinel_admin_token
+    except Exception:
+        return None
+    token = (token or "").strip()
+    return token or None

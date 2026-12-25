@@ -14,6 +14,7 @@ from sqlmodel import SQLModel, select
 from backend import agent, database, main, payout_guard
 from backend.config import get_settings
 from backend.services.ingestion import SourceEvent
+from backend.services.onchain import PayoutNotBroadcast, PayoutOutcomeUnknown, PayoutReverted
 
 TOKEN = "correct-horse-battery-staple"
 FAKE_TX = "0x" + "a" * 64
@@ -21,13 +22,24 @@ MOCK_TX = "0x" + "e" * 64
 
 
 class FakeTransactor:
+    """Stands in for PayoutTransactor. behaviour:
+    ok            broadcast returns a hash, receipt is a success
+    raise         broadcast raises an unexplained error (outcome unknown)
+    none          broadcast returns no hash
+    not_broadcast broadcast fails before anything was sent
+    reverted      receipt says the transaction failed
+    no_receipt    no receipt arrives in time
+    """
+
     sends: list[tuple[str, int]] = []
-    behaviour = "ok"  # "ok" | "raise" | "none"
+    behaviour = "ok"
 
     def __init__(self, **_):
         pass
 
-    def send_payout(self, to_address, amount_units, reason):
+    def broadcast_payout(self, to_address, amount_units, reason):
+        if FakeTransactor.behaviour == "not_broadcast":
+            raise PayoutNotBroadcast("rpc down")
         FakeTransactor.sends.append((to_address, amount_units))
         if FakeTransactor.behaviour == "raise":
             raise RuntimeError("rpc exploded")
@@ -35,13 +47,19 @@ class FakeTransactor:
             return None
         return FAKE_TX
 
+    def wait_for_receipt(self, tx_hash, timeout=0):
+        if FakeTransactor.behaviour == "reverted":
+            raise PayoutReverted(tx_hash)
+        if FakeTransactor.behaviour == "no_receipt":
+            raise PayoutOutcomeUnknown("timed out", tx_hash=tx_hash)
+
 
 def make_event(n: int = 1) -> SourceEvent:
     return SourceEvent(
         source="usgs",
         disaster_type="Earthquake",
         description=f"M7.1 earthquake number {n}",
-        location=(35.0, 139.0),
+        location=(-80.0 + (n * 13) % 160, 139.0),  # distinct events are far apart, so none count as near-matches
         raw={"id": f"eq-{n}"},
         severity="high",
     )
@@ -62,6 +80,7 @@ def env(tmp_path, monkeypatch):
     live = main.settings.model_copy(
         update={
             "sentinel_mode": "LIVE",
+            "ledger_persistent": True,
             "sentinel_private_key": "not-a-real-key",
             "rpc_url": "http://rpc.invalid",
             "contract_address": "0x" + "1" * 40,
@@ -114,7 +133,7 @@ def call(method, path, headers=None, **kw):
 def analyze_body(n=1):
     ev = make_event(n)
     return {
-        "id": "x",
+        "id": f"usgs:eq-{n}",
         "source": ev.source,
         "disaster_type": ev.disaster_type,
         "description": ev.description,
@@ -122,6 +141,12 @@ def analyze_body(n=1):
         "raw": ev.raw,
         "severity": ev.severity,
     }
+
+
+def ingest_for_admin(*numbers):
+    """Pretend the server ingested these events itself (real payouts look events up by id)."""
+    for n in numbers or (1,):
+        main._remember_event(make_event(n))
 
 
 # ---- auth -----------------------------------------------------------------
@@ -204,6 +229,9 @@ def test_simulate_without_token_never_sends(monkeypatch):
         def ingest(self):
             return Result()
 
+        def close(self):
+            pass
+
     monkeypatch.setattr(main, "IngestionSwitchboard", Switch)
     r = call("POST", "/simulate", json={})
     assert r.status_code == 200
@@ -211,11 +239,12 @@ def test_simulate_without_token_never_sends(monkeypatch):
 
 
 def test_admin_analyze_sends_real_tx_once():
+    ingest_for_admin()
     r = call("POST", "/analyze", headers={"X-Admin-Token": TOKEN}, json=analyze_body())
     assert r.json()["result"]["ai_decision"]["tx_hash"] == FAKE_TX
     assert len(FakeTransactor.sends) == 1
     ledger = run(ledger_rows())
-    assert [(l.status, l.tx_hash) for l in ledger] == [("sent", FAKE_TX)]
+    assert [(row.status, row.tx_hash) for row in ledger] == [("sent", FAKE_TX)]
 
 
 def test_mock_payout_does_not_block_later_real_payout():
@@ -300,7 +329,7 @@ def test_send_returning_no_hash_is_also_pending():
     FakeTransactor.behaviour = "none"
     res = run(main.process_event_pipeline(make_event(), allow_real_tx=True))
     assert res.status == "payout_pending_review"
-    assert [l.status for l in run(ledger_rows())] == ["pending"]
+    assert [row.status for row in run(ledger_rows())] == ["pending"]
 
 
 def test_process_dies_after_send_before_record(monkeypatch):
@@ -312,7 +341,7 @@ def test_process_dies_after_send_before_record(monkeypatch):
 
     ev = make_event()
     with monkeypatch.context() as m:
-        m.setattr(payout_guard, "mark_sent", die)
+        m.setattr(payout_guard, "finalize_sent", die)
         with pytest.raises(Crash):
             run(main.process_event_pipeline(ev, allow_real_tx=True))
     assert len(FakeTransactor.sends) == 1

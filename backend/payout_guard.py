@@ -1,16 +1,22 @@
-"""Admin authentication and the real-payout ledger.
+"""Admin authentication, the real-payout ledger, and held events.
 
-Real transactions need an admin token (SENTINEL_ADMIN_TOKEN) and are recorded
-in a ledger *before* they are sent, so a crash between send and record can
-never lead to a silent second payment for the same event.
+Real transactions need an admin token (SENTINEL_ADMIN_TOKEN) and only ever
+cover events the server ingested itself. Every real payout goes through the
+ledger table (PayoutIntent) in this order:
 
-Ledger row states for a real payout:
-- "pending": intent written, outcome unknown. Either the send is still in
-  flight, it failed in a way that cannot prove nothing was broadcast, or the
-  process died. No tx hash. It is never retried automatically: while any
-  pending row exists, all real payouts are halted until an operator checks
-  the chain and calls resolve_intent().
-- "sent": the transaction hash is stored.
+1. begin_intent: one atomic INSERT that checks, inside the database, that no
+   other payout is in flight, that this event has no active row, and that the
+   vault has room. The row starts as "pending".
+2. The transaction is broadcast and its hash is written onto the pending row.
+3. finalize_sent: after a successful receipt the row becomes "sent" and the
+   event row (what the dashboard shows) is written in the same commit.
+
+Row states:
+- "pending": money may have moved or may still move. Counts as spent, and
+  halts all other real payouts until an operator resolves it.
+- "sent": paid. Counts as spent. Never deleted or reopened.
+- "failed": known not paid (failed before broadcast, reverted, or an operator
+  checked the chain). Does not count; the event may be tried again.
 
 Mock payouts never touch the ledger, so they cannot block a real payout.
 """
@@ -18,44 +24,92 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
-import os
+import re
 import weakref
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Optional
 
 from fastapi import Header, HTTPException
+from sqlalchemy import Index, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, SQLModel, select
 
-from backend.database import get_session
+from backend.config import get_admin_token
+from backend.database import SentinelEventDB, get_session
+from backend.policy import distance_km
 
 logger = logging.getLogger(__name__)
 
 ADMIN_TOKEN_ENV = "SENTINEL_ADMIN_TOKEN"
+MOCK_TX = "0x" + "e" * 64
+TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+
+# A new event of the same kind this close to a paid or pending one, this soon, waits for an admin.
+NEAR_MATCH_KM = 100.0
+NEAR_MATCH_WINDOW = timedelta(hours=72)
+
+
+def _now() -> datetime:
+    """Naive UTC, which is what SQLite stores."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _stamp(value: datetime) -> str:
+    return value.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
 class PayoutIntent(SQLModel, table=True):
+    __table_args__ = (
+        Index("uq_payoutintent_active_event", "event_id", unique=True, sqlite_where=text("status IN ('pending', 'sent')")),
+    )
+
     id: Optional[int] = Field(default=None, primary_key=True)
-    event_id: str = Field(index=True, unique=True)
-    status: str = "pending"  # "pending" | "sent"
+    event_id: str = Field(index=True)
+    status: str = "pending"  # "pending" | "sent" | "failed"
     amount_usdc: str
+    amount_units: int
     to_address: str
     tx_hash: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    bucket: str = ""
+    lat: float = 0.0
+    lon: float = 0.0
+    event_json: str = "{}"  # fields for the dashboard's event row, written when the payout is final
+    note: Optional[str] = None
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
 
 
-class PayoutOutcomeUnknown(Exception):
-    """A send was attempted but we cannot prove whether it was broadcast."""
+class PayoutHold(SQLModel, table=True):
+    """An event the server will not pay until an admin confirms it."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    event_key: str = Field(index=True, unique=True)
+    status: str = "held"  # "held" | "confirmed"
+    reason: str
+    matched_event_id: Optional[str] = None
+    disaster_type: str = ""
+    description: str = ""
+    lat: float = 0.0
+    lon: float = 0.0
+    created_at: datetime = Field(default_factory=_now)
 
 
-def _admin_token() -> Optional[str]:
-    return os.environ.get(ADMIN_TOKEN_ENV) or None
+class PayoutRefused(Exception):
+    """A real payout must not start. The message is the status returned to the caller."""
 
+
+class ResolveRefused(Exception):
+    """An operator action that would be unsafe or does not apply."""
+
+
+# ---- admin auth -----------------------------------------------------------
 
 def token_matches(supplied: Optional[str]) -> bool:
     """Constant-time comparison. False if nothing is configured (fail closed)."""
-    expected = _admin_token()
+    expected = get_admin_token()
     if expected is None or supplied is None:
         return False
     return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
@@ -63,7 +117,7 @@ def token_matches(supplied: Optional[str]) -> bool:
 
 async def require_admin(x_admin_token: Optional[str] = Header(default=None)) -> None:
     """Dependency for routes that always need the admin token."""
-    if _admin_token() is None:
+    if get_admin_token() is None:
         raise HTTPException(status_code=503, detail="Admin actions are disabled: SENTINEL_ADMIN_TOKEN is not set")
     if not token_matches(x_admin_token):
         raise HTTPException(status_code=401, detail="Invalid or missing admin token")
@@ -82,15 +136,18 @@ async def optional_admin(x_admin_token: Optional[str] = Header(default=None)) ->
     return True
 
 
+# ---- in-process serialization ---------------------------------------------
+
 _locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
 
 def payout_lock() -> asyncio.Lock:
-    """The one lock held from the vault balance read through the recorded payout.
+    """Serializes payouts inside this process, from the balance read through the final record.
 
-    All payout code runs on the event loop (nothing is dispatched to threads),
-    so an asyncio lock is sufficient. Kept per loop so it also works across
-    test event loops.
+    The slow work (AI call, broadcast, receipt wait) runs in threads while the
+    lock is held, so the event loop stays free. Other processes are held back
+    by the database itself (see begin_intent), not by this lock. Kept per loop
+    so it also works across test event loops.
     """
     loop = asyncio.get_running_loop()
     lock = _locks.get(loop)
@@ -99,34 +156,246 @@ def payout_lock() -> asyncio.Lock:
     return lock
 
 
-async def payout_block_reason(event_id: str) -> Optional[str]:
-    """Why a real payout for this event must not be sent right now, if any."""
-    async for session in get_session():
-        rows = (await session.execute(select(PayoutIntent))).scalars().all()
-        for row in rows:
-            if row.event_id == event_id:
-                return "duplicate_event" if row.status == "sent" else "payout_pending_review"
-        if any(row.status == "pending" for row in rows):
-            return "payout_halted_pending_review"
-    return None
+# ---- balance the real payouts are gated on --------------------------------
+
+_INTENT = PayoutIntent.__tablename__
+_EVENTS = SentinelEventDB.__tablename__
+
+# Micro-USDC spent by real payouts: ledger rows that are sent or pending, plus
+# real payouts recorded as events before the ledger existed. Mock rows
+# (MOCK_TX) are never counted.
+_SPENT_UNITS_SQL = f"""(
+    (SELECT COALESCE(SUM(amount_units), 0) FROM {_INTENT} WHERE status IN ('pending', 'sent'))
+  + (SELECT COALESCE(SUM(CAST(ROUND(CAST(payout_amount AS REAL) * 1000000) AS INTEGER)), 0)
+       FROM {_EVENTS}
+      WHERE payout_tx IS NOT NULL AND payout_tx != :mock_tx
+        AND payout_tx NOT IN (SELECT tx_hash FROM {_INTENT} WHERE tx_hash IS NOT NULL))
+)"""
 
 
-async def begin_intent(event_id: str, amount_usdc: str, to_address: str) -> int:
+def budget_units(vault_usdc: float) -> int:
+    return int(Decimal(str(vault_usdc)) * 1_000_000)
+
+
+async def real_vault_balance_usdc(vault_usdc: float) -> float:
+    """What the vault has left for real payouts. Ignores mock rows."""
     async for session in get_session():
-        intent = PayoutIntent(event_id=event_id, amount_usdc=amount_usdc, to_address=to_address)
-        session.add(intent)
-        await session.commit()
-        return intent.id
+        spent = (await session.execute(text(f"SELECT {_SPENT_UNITS_SQL}"), {"mock_tx": MOCK_TX})).scalar_one()
+        return max(0.0, float(Decimal(budget_units(vault_usdc) - int(spent)) / 1_000_000))
     raise RuntimeError("no database session")
 
 
-async def mark_sent(intent_id: int, tx_hash: str) -> None:
+# ---- admission checks -----------------------------------------------------
+
+async def payout_block_reason(
+    event_key: str,
+    *,
+    stable: bool,
+    bucket: str,
+    lat: float,
+    lon: float,
+    disaster_type: str,
+    description: str,
+) -> Optional[str]:
+    """Why a real payout for this event must not start right now, if any.
+
+    Events without a stable feed id, and events that closely match a paid or
+    pending one, are recorded as held and wait for an admin to confirm them.
+    """
+    async for session in get_session():
+        rows = (
+            (await session.execute(select(PayoutIntent).where(PayoutIntent.status.in_(("pending", "sent")))))
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            if row.event_id == event_key:
+                return "duplicate_event" if row.status == "sent" else "payout_pending_review"
+        if any(row.status == "pending" for row in rows):
+            return "payout_halted_pending_review"
+
+        hold = (await session.execute(select(PayoutHold).where(PayoutHold.event_key == event_key))).scalars().first()
+        if hold is not None and hold.status == "confirmed":
+            return None
+
+        reason: Optional[str] = None
+        matched: Optional[str] = None
+        if not stable:
+            reason = "no_stable_feed_id"
+        else:
+            cutoff = _now() - NEAR_MATCH_WINDOW
+            for row in rows:
+                if row.bucket == bucket and row.created_at >= cutoff and distance_km((lat, lon), (row.lat, row.lon)) <= NEAR_MATCH_KM:
+                    reason, matched = "near_match", row.event_id
+                    break
+        if reason is None:
+            return None
+
+        if hold is None:
+            session.add(
+                PayoutHold(
+                    event_key=event_key,
+                    reason=reason,
+                    matched_event_id=matched,
+                    disaster_type=disaster_type,
+                    description=description[:500],
+                    lat=lat,
+                    lon=lon,
+                )
+            )
+            await session.commit()
+        return "held_for_confirmation"
+    return None
+
+
+async def list_held() -> list[dict]:
+    async for session in get_session():
+        rows = (await session.execute(select(PayoutHold).where(PayoutHold.status == "held"))).scalars().all()
+        return [
+            {
+                "event_key": r.event_key,
+                "reason": r.reason,
+                "matched_event_id": r.matched_event_id,
+                "disaster_type": r.disaster_type,
+                "description": r.description,
+                "location": [r.lat, r.lon],
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+    return []
+
+
+async def confirm_hold(event_key: str) -> None:
+    """Admin approval for one held event. The next real run of that event may pay it (once)."""
+    async for session in get_session():
+        hold = (await session.execute(select(PayoutHold).where(PayoutHold.event_key == event_key))).scalars().first()
+        if hold is None:
+            raise KeyError(event_key)
+        hold.status = "confirmed"
+        session.add(hold)
+        await session.commit()
+
+
+# ---- ledger writes --------------------------------------------------------
+
+_RESERVE_SQL = f"""
+INSERT INTO {_INTENT}
+    (event_id, status, amount_usdc, amount_units, to_address, bucket, lat, lon, event_json, created_at, updated_at)
+SELECT :event_id, 'pending', :amount_usdc, :units, :to_address, :bucket, :lat, :lon, :event_json, :now, :now
+WHERE NOT EXISTS (SELECT 1 FROM {_INTENT} WHERE status = 'pending')
+  AND NOT EXISTS (SELECT 1 FROM {_INTENT} WHERE event_id = :event_id AND status IN ('pending', 'sent'))
+  AND {_SPENT_UNITS_SQL} + :units <= :budget
+"""
+
+
+async def begin_intent(
+    event_key: str,
+    *,
+    amount_usdc: str,
+    amount_units: int,
+    to_address: str,
+    bucket: str,
+    lat: float,
+    lon: float,
+    event_fields: dict[str, Any],
+    vault_usdc: float,
+) -> int:
+    """Reserve the payout in the database, atomically. Raises PayoutRefused if it must not go ahead.
+
+    One INSERT ... SELECT does the checks and the insert under SQLite's write
+    lock, so two processes sharing the file cannot both pass the balance check.
+    """
+    params = {
+        "event_id": event_key,
+        "amount_usdc": amount_usdc,
+        "units": amount_units,
+        "to_address": to_address,
+        "bucket": bucket,
+        "lat": lat,
+        "lon": lon,
+        "event_json": json.dumps(event_fields),
+        "now": _stamp(_now()),
+        "budget": budget_units(vault_usdc),
+        "mock_tx": MOCK_TX,
+    }
+    async for session in get_session():
+        try:
+            result = await session.execute(text(_RESERVE_SQL), params)
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise PayoutRefused("duplicate_event") from exc
+        if result.rowcount == 1:
+            row = (
+                (
+                    await session.execute(
+                        select(PayoutIntent).where(PayoutIntent.event_id == event_key, PayoutIntent.status == "pending")
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            return row.id
+        active = (await session.execute(select(PayoutIntent).where(PayoutIntent.status.in_(("pending", "sent"))))).scalars().all()
+        for row in active:
+            if row.event_id == event_key:
+                raise PayoutRefused("duplicate_event" if row.status == "sent" else "payout_pending_review")
+        if any(row.status == "pending" for row in active):
+            raise PayoutRefused("payout_halted_pending_review")
+        raise PayoutRefused("insufficient_vault")
+    raise RuntimeError("no database session")
+
+
+async def _change_status(session, intent_id: int, new_status: str, *, tx_hash: Optional[str], note: Optional[str]) -> None:
+    """Move a pending row to a final state. Fails if another actor already moved it."""
+    values: dict[str, Any] = {"status": new_status, "updated_at": _now()}
+    if tx_hash is not None:
+        values["tx_hash"] = tx_hash
+    if note is not None:
+        values["note"] = note
+    result = await session.execute(
+        update(PayoutIntent).where(PayoutIntent.id == intent_id, PayoutIntent.status == "pending").values(**values)
+    )
+    if result.rowcount != 1:
+        await session.rollback()
+        raise ResolveRefused("payout is not pending")
+
+
+async def record_broadcast(intent_id: int, tx_hash: str) -> None:
+    """Write the hash onto the still-pending row as soon as it is known."""
+    async for session in get_session():
+        await session.execute(
+            update(PayoutIntent)
+            .where(PayoutIntent.id == intent_id, PayoutIntent.status == "pending")
+            .values(tx_hash=tx_hash, updated_at=_now())
+        )
+        await session.commit()
+
+
+async def mark_failed(intent_id: int, note: str) -> None:
+    async for session in get_session():
+        await _change_status(session, intent_id, "failed", tx_hash=None, note=note)
+        await session.commit()
+
+
+async def finalize_sent(intent_id: int, tx_hash: str) -> None:
+    """Mark paid and write the dashboard's event row in one commit, so neither can be lost alone."""
     async for session in get_session():
         intent = await session.get(PayoutIntent, intent_id)
-        intent.status = "sent"
-        intent.tx_hash = tx_hash
-        intent.updated_at = datetime.now(timezone.utc)
-        session.add(intent)
+        if intent is None:
+            raise KeyError(intent_id)
+        await _change_status(session, intent_id, "sent", tx_hash=tx_hash, note=None)
+        fields = json.loads(intent.event_json)
+        session.add(
+            SentinelEventDB(
+                **fields,
+                processed=True,
+                payout_tx=tx_hash,
+                payout_amount=intent.amount_usdc,
+                payout_timestamp=_now(),
+            )
+        )
         await session.commit()
 
 
@@ -138,6 +407,7 @@ async def list_pending() -> list[dict]:
                 "event_id": r.event_id,
                 "amount_usdc": r.amount_usdc,
                 "to_address": r.to_address,
+                "tx_hash": r.tx_hash,
                 "created_at": r.created_at.isoformat(),
             }
             for r in rows
@@ -148,19 +418,27 @@ async def list_pending() -> list[dict]:
 async def resolve_intent(event_id: str, tx_hash: Optional[str] = None) -> None:
     """Operator step after checking the chain for a pending payout.
 
-    With a tx_hash the payout is marked sent. Without one the intent is
-    deleted, which is only correct if the chain shows nothing was sent; the
-    event can then be paid again.
+    With a tx_hash the payout is recorded as sent (ledger and dashboard).
+    Without one it is recorded as failed, which is only correct if the chain
+    shows nothing was sent; the event can then be paid again. Rows that are
+    already sent or failed are never changed.
     """
+    if tx_hash is not None and not TX_HASH_RE.match(tx_hash):
+        raise ResolveRefused("tx_hash must be 0x followed by 64 hex characters")
     async for session in get_session():
-        row = (await session.execute(select(PayoutIntent).where(PayoutIntent.event_id == event_id))).scalars().first()
+        row = (
+            (await session.execute(select(PayoutIntent).where(PayoutIntent.event_id == event_id, PayoutIntent.status != "failed")))
+            .scalars()
+            .first()
+        )
         if row is None:
             raise KeyError(event_id)
-        if tx_hash:
-            row.status = "sent"
-            row.tx_hash = tx_hash
-            row.updated_at = datetime.now(timezone.utc)
-            session.add(row)
-        else:
-            await session.delete(row)
-        await session.commit()
+        if row.status != "pending":
+            raise ResolveRefused(f"payout is already {row.status}; it cannot be changed")
+        if tx_hash is not None and row.tx_hash and row.tx_hash.lower() != tx_hash.lower():
+            raise ResolveRefused(f"this payout was broadcast as {row.tx_hash}, not {tx_hash}")
+        intent_id = row.id
+    if tx_hash is not None:
+        await finalize_sent(intent_id, tx_hash)
+    else:
+        await mark_failed(intent_id, "operator confirmed nothing was sent")
