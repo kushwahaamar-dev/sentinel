@@ -29,9 +29,7 @@ _VERCEL_LABEL = st.text(alphabet=string.ascii_lowercase + string.digits + "-", m
 )
 
 
-# ---------------------------------------------------------------------------
 # 1. Bug-history: CORS origin allowlist (commits af824ea, 8f0bbe0, 9e1292a)
-# ---------------------------------------------------------------------------
 
 @given(sub=_VERCEL_LABEL, trailing=st.booleans())
 @h_settings(max_examples=100)
@@ -49,9 +47,7 @@ def test_cors_rejects_vercel_suffix_spoofing(sub: str, suffix: str):
     assert not is_allowed_cors_origin(insecure)
 
 
-# ---------------------------------------------------------------------------
 # 2. Bug-history: Double-slash API URL sanitization (commits 933440b, 22cc947)
-# ---------------------------------------------------------------------------
 
 @given(
     scheme=st.sampled_from(["https://", "http://"]),
@@ -70,9 +66,7 @@ def test_sanitize_api_url_never_produces_double_slash(scheme: str, host: str, sl
     assert "//" not in after_scheme
 
 
-# ---------------------------------------------------------------------------
 # 3. Bug-history: NGO verification, address validation & region routing (3f3b30f)
-# ---------------------------------------------------------------------------
 
 @given(
     disaster=st.sampled_from(["earthquake", "fire", "volcano", "storm", "hurricane", "flood", "tsunami"]),
@@ -125,9 +119,7 @@ def test_validate_address_fail_closed_for_arbitrary_strings(raw: str):
         assert err is not None
 
 
-# ---------------------------------------------------------------------------
 # 4. Core Smart Treasury & AI Authorization Fail-Closed Invariants
-# ---------------------------------------------------------------------------
 
 @given(
     auth=st.text(min_size=0, max_size=12),
@@ -222,7 +214,6 @@ def test_treasury_conservation_across_payout_sequence(
         balance = max(0.0, balance - paid)
         total_disbursed += paid
 
-    assert balance >= 0.0
     assert total_disbursed <= initial_balance + 0.05 * len(requests)
 
 

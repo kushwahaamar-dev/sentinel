@@ -49,7 +49,6 @@ export function ModeToggle({ mode, onModeChange, apiUrl }: Props) {
         )}
       </div>
       
-      {/* Toggle Switch */}
       <div 
         className={`relative w-12 h-6 rounded-full transition-colors ${
           isLive ? "bg-emerald-500/30" : "bg-amber-500/30"

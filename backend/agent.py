@@ -152,10 +152,8 @@ def _intelligent_fallback(disaster_type: str, raw_data: Dict[str, Any], location
     dt_lower = disaster_type.lower()
     severity = str(raw_data.get("severity", raw_data.get("alert_level", ""))).lower()
     
-    # Check for high-severity indicators
     is_red_alert = severity in ("red", "severe", "extreme", "warning")
     
-    # Earthquake analysis
     if "quake" in dt_lower or "earthquake" in dt_lower or "eq" in dt_lower:
         magnitude = raw_data.get("magnitude", 0)
         if magnitude >= 7.0 or is_red_alert:
@@ -167,7 +165,6 @@ def _intelligent_fallback(disaster_type: str, raw_data: Dict[str, Any], location
                 "payout_amount_usdc": str(min(10000, int(magnitude * 1000) if magnitude else 6500))
             }
     
-    # Fire/Volcano analysis
     if "fire" in dt_lower or "volcano" in dt_lower or "wildfire" in dt_lower:
         if is_red_alert or "active" in str(raw_data).lower():
             return {
@@ -178,7 +175,6 @@ def _intelligent_fallback(disaster_type: str, raw_data: Dict[str, Any], location
                 "payout_amount_usdc": "5500"
             }
     
-    # Storm/Hurricane analysis
     if "storm" in dt_lower or "hurricane" in dt_lower or "cyclone" in dt_lower or "tsunami" in dt_lower or "flood" in dt_lower or "fl" == dt_lower:
         if is_red_alert or "evacuation" in str(raw_data).lower() or "warning" in str(raw_data).lower():
             return {

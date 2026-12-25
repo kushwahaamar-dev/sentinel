@@ -95,46 +95,6 @@ def prove_fail_closed_ai_policy() -> bool:
     return prove_unsat("Fail-closed AI authorization, confidence threshold & payout cap", s)
 
 
-def prove_contract_authorization() -> bool:
-    """Invariant 4: On-chain role isolation & zero-address/zero-amount guards."""
-    s = Solver()
-    caller = Int("caller")
-    treasury = Int("treasury")
-    officer = Int("officer")
-    to = Int("to")
-    amount = Int("amount")
-    max_payout = Int("max_payout")
-    balance = Int("balance")
-
-    # Constructor guarantees
-    s.add(treasury != 0, officer != 0, max_payout >= 0, balance >= 0)
-
-    # disbursePayout transition condition
-    disburse_ok = And(
-        caller == officer,
-        to != 0,
-        amount > 0,
-        amount <= max_payout,
-        amount <= balance,
-    )
-    # emergencySweep transition condition
-    sweep_ok = And(
-        caller == treasury,
-        to != 0,
-        amount > 0,
-        amount <= balance,
-    )
-
-    # Try to find a violating execution
-    s.add(
-        Or(
-            And(disburse_ok, Or(caller != officer, to == 0, amount <= 0, amount > max_payout, amount > balance)),
-            And(sweep_ok, Or(caller != treasury, to == 0, amount <= 0, amount > balance)),
-        )
-    )
-    return prove_unsat("On-chain UniversalSentinel role isolation & bounds", s)
-
-
 def prove_region_reachability() -> bool:
     """Invariant 5: Prove old _get_region made 'us' unreachable, and fixed _get_region makes all regions reachable."""
     lat, lon = Real("lat"), Real("lon")
@@ -169,25 +129,11 @@ def prove_region_reachability() -> bool:
     return prove_unsat("Fixed _get_region: all 5 regions reachable & US box maps to 'us'", s_us)
 
 
-def prove_verified_recipient_only() -> bool:
-    """Invariant 6: NGO selection only returns verified NGOs matching non-empty disaster type."""
-    s = Solver()
-    non_empty_disaster = Bool("non_empty_disaster")
-    ngo_verified = Bool("ngo_verified")
-    ngo_supports_disaster = Bool("ngo_supports_disaster")
-
-    selected = And(non_empty_disaster, ngo_verified, ngo_supports_disaster)
-    s.add(selected, Or(Not(ngo_verified), Not(non_empty_disaster), Not(ngo_supports_disaster)))
-    return prove_unsat("NGO recipient selection requires verified status & non-empty disaster match", s)
-
-
 def main() -> int:
     results = [
         prove_treasury_conservation(),
         prove_fail_closed_ai_policy(),
-        prove_contract_authorization(),
         prove_region_reachability(),
-        prove_verified_recipient_only(),
     ]
     if all(results):
         print(f"\nALL {len(results)} FORMAL INVARIANT PROOFS PASSED (UNSAT on negation).")

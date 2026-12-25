@@ -104,7 +104,6 @@ export function StatsPanel({ apiUrl }: Props) {
 
               {stats ? (
                 <div className="space-y-4">
-                  {/* Main Stats Grid */}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="glass rounded-xl p-4 border-l-2 border-l-emerald-500">
                       <div className="text-[10px] uppercase tracking-[0.1em] text-slate-400">Vault Balance</div>
@@ -124,7 +123,6 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Events by Type */}
                   <div className="glass rounded-xl p-4">
                     <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 mb-3">Events by Type</div>
                     <div className="flex gap-4">
@@ -147,7 +145,6 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Last Payout Info */}
                   {stats.last_payout && (
                     <div className="glass rounded-xl p-4 border-l-2 border-l-sky-500">
                       <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 mb-2">Last Payout</div>
@@ -163,7 +160,6 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   )}
 
-                  {/* System Status */}
                   <div className="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-white/5">
                     <div className="flex items-center gap-2">
                       <Clock size={12} />

@@ -4,7 +4,6 @@ from sqlmodel import Field, SQLModel
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
-# Database Models
 class SentinelLog(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     timestamp: datetime = Field(default_factory=datetime.utcnow)
@@ -32,7 +31,6 @@ class SentinelEventDB(SQLModel, table=True):
     ngo_id: Optional[str] = None
     payout_timestamp: Optional[datetime] = None
 
-# Async Engine
 sqlite_file_name = "sentinel.db"
 sqlite_url = f"sqlite+aiosqlite:///{sqlite_file_name}"
 

@@ -92,7 +92,6 @@ export function PolicyViewer({ apiUrl }: Props) {
 
               {policy ? (
                 <div className="space-y-5">
-                  {/* Vault Info */}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="glass rounded-xl p-4 border-l-2 border-l-emerald-500">
                       <div className="text-[10px] uppercase tracking-[0.1em] text-slate-400">Vault Balance</div>
@@ -104,7 +103,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Parametric Triggers */}
                   <div>
                     <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 mb-3">Parametric Triggers</div>
                     <div className="space-y-2">
@@ -143,7 +141,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* AI Config */}
                   <div className="glass rounded-xl p-4">
                     <div className="flex items-center gap-2 mb-3">
                       <Cpu size={14} className="text-neon" />
@@ -155,7 +152,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Data Sources */}
                   <div className="glass rounded-xl p-4">
                     <div className="flex items-center gap-2 mb-3">
                       <Database size={14} className="text-sky-400" />
@@ -168,7 +164,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* High Risk Zones */}
                   <div className="glass rounded-xl p-4">
                     <div className="flex items-center gap-2 mb-3">
                       <MapPin size={14} className="text-rose-400" />
