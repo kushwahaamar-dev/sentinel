@@ -40,6 +40,26 @@ SOURCE_STATUS_CACHE: dict[str, dict] = {
 STARTUP_TIME = datetime.now(timezone.utc)
 
 
+_INGEST_LOCK = asyncio.Lock()
+
+
+def _ingest_blocking():
+    switchboard = IngestionSwitchboard()
+    try:
+        return switchboard.ingest()
+    finally:
+        switchboard.close()
+
+
+async def _ingest():
+    """Run a scan in a worker thread so the event loop keeps serving requests.
+
+    Scans are still one at a time, as they were when ingest() blocked the loop.
+    """
+    async with _INGEST_LOCK:
+        return await asyncio.to_thread(_ingest_blocking)
+
+
 async def _append_logs(*entries: Tuple[str, str]) -> None:
     async for session in get_session():
         for text, status in entries:
@@ -85,7 +105,7 @@ async def background_poller():
                 continue
 
             logger.info("Running background poll...")
-            result = IngestionSwitchboard().ingest()
+            result = await _ingest()
 
             now = datetime.now(timezone.utc).isoformat()
             source_counts = Counter(e.source for e in result.events)
@@ -368,7 +388,7 @@ class AnalyzeRequest(BaseModel):
 @app.post("/simulate")
 async def simulate(req: SimulationRequest):
     await _append_logs(("SYSTEM: STARTING SCAN SEQUENCE...", "ok"))
-    result = IngestionSwitchboard().ingest()
+    result = await _ingest()
 
     events_to_process = result.events
     if req.scenario_type:
@@ -395,7 +415,7 @@ async def live_ingest():
     if settings.sentinel_mode != "LIVE":
         raise HTTPException(status_code=400, detail="Not in LIVE mode")
 
-    result = IngestionSwitchboard().ingest()
+    result = await _ingest()
     if result.logs:
         await _append_logs(*((log, "ok") for log in result.logs))
 
