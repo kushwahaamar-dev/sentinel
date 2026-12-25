@@ -285,7 +285,8 @@ async def process_event_pipeline(event: SourceEvent):
                         chain_id=settings.chain_id,
                     )
                     amount_units = int(float(decision.payout_amount_usdc) * 1e6)
-                    tx_hash = transactor.send_payout(
+                    tx_hash = await asyncio.to_thread(
+                        transactor.send_payout,
                         to_address=ngo_selected.address,
                         amount_units=amount_units,
                         reason=f"Disaster: {event.description[:100]}",
