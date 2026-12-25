@@ -482,8 +482,8 @@ async def list_pending() -> list[dict]:
     return []
 
 
-async def pending_tx_hash(event_id: str) -> Optional[str]:
-    """The broadcast hash on the event's pending row, if it has one. KeyError if there is no pending row."""
+async def pending_details(event_id: str) -> dict:
+    """Recipient, amount and broadcast hash (if any) of the event's pending row. KeyError if there is no pending row."""
     async for session in get_session():
         row = (
             (await session.execute(select(PayoutIntent).where(PayoutIntent.event_id == event_id, PayoutIntent.status == "pending")))
@@ -492,8 +492,8 @@ async def pending_tx_hash(event_id: str) -> Optional[str]:
         )
         if row is None:
             raise KeyError(event_id)
-        return row.tx_hash
-    return None
+        return {"to_address": row.to_address, "amount_units": row.amount_units, "tx_hash": row.tx_hash}
+    raise RuntimeError("no database session")
 
 
 async def resolve_intent(event_id: str, tx_hash: Optional[str] = None, *, reverted_hash: Optional[str] = None) -> None:

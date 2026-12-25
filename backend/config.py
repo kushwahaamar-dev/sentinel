@@ -1,3 +1,4 @@
+import math
 from functools import lru_cache
 from typing import Literal, Optional
 
@@ -29,13 +30,11 @@ class Settings(BaseSettings):
     )
     near_match_km: float = Field(
         default=100.0,
-        ge=0,
         alias="SENTINEL_NEAR_MATCH_KM",
         description="A new event of the same kind this close to a paid or pending one is held for an admin.",
     )
     near_match_hours: float = Field(
         default=72.0,
-        ge=0,
         alias="SENTINEL_NEAR_MATCH_HOURS",
         description="How long after a payout a nearby event of the same kind is still held.",
     )
@@ -67,12 +66,20 @@ class Settings(BaseSettings):
 
     @field_validator("near_match_km", "near_match_hours", mode="before")
     @classmethod
-    def _blank_limit(cls, value, info):
+    def _limit(cls, value, info):
+        """Blank means the default. Anything that is not a finite number above zero stops startup."""
+        field = cls.model_fields[info.field_name]
         if isinstance(value, str):
             value = value.strip()
             if not value:
-                return cls.model_fields[info.field_name].default
-        return value
+                return field.default
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float("nan")
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError(f"{field.alias} must be a finite number above zero, got {value!r}")
+        return number
 
 
 @lru_cache

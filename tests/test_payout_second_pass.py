@@ -1,6 +1,5 @@
 """Second hardening pass: resolve with a broadcast hash, unique hashes, near-match inside the reservation,
 cross-feed kinds and settings. Everything is faked: no RPC, no keys, no money."""
-import asyncio
 import os
 import sqlite3
 import subprocess
@@ -107,7 +106,7 @@ def test_python_level_resolve_also_refuses_without_proof():
 def test_not_sent_without_a_hash_still_works():
     FakeTransactor.behaviour = "raise"
     run(main.process_event_pipeline(make_event(1), allow_real_tx=True))
-    assert resolve(event_id="usgs:eq-1", outcome="not_sent").status_code == 200
+    assert resolve(event_id="usgs:eq-1", outcome="not_sent", confirm_not_broadcast=True).status_code == 200
 
 
 # ---- 2. a hash can sit on only one payout -----------------------------------

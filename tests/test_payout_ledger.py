@@ -181,7 +181,7 @@ def test_resolve_never_touches_a_sent_row():
 def test_resolve_not_sent_frees_the_event_and_the_balance():
     event_id = make_pending()
     assert run(payout_guard.real_vault_balance_usdc(10_000.0)) == 9900.0  # pending counts as spent
-    assert resolve(event_id=event_id, outcome="not_sent").status_code == 200
+    assert resolve(event_id=event_id, outcome="not_sent", confirm_not_broadcast=True).status_code == 200
     assert run(payout_guard.real_vault_balance_usdc(10_000.0)) == 10_000.0
     assert run(main.process_event_pipeline(make_event(1), allow_real_tx=True)).status == "completed"
     assert ledger_pairs() == [(event_id, "failed"), (event_id, "sent")]

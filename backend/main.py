@@ -27,7 +27,7 @@ from backend.policy import (
 )
 from backend.services.ingestion import IngestionSwitchboard, SourceEvent
 from backend.services.ngo_manager import NGOManager
-from backend.services.onchain import PayoutNotBroadcast, PayoutOutcomeUnknown, PayoutReverted, PayoutTransactor
+from backend.services.onchain import PayoutNotBroadcast, PayoutOutcomeUnknown, PayoutMismatch, PayoutReverted, PayoutTransactor, verify_payout_tx
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -733,17 +733,26 @@ async def pending_payouts():
 RESOLVE_RECEIPT_WAIT_SECONDS = 15
 
 
-async def _reverted_hash_for(event_id: str) -> Optional[str]:
-    """For closing a pending payout as not sent: if it has a broadcast hash, ask the chain once (bounded wait).
+async def _reverted_hash_for(event_id: str, confirm_not_broadcast: bool) -> Optional[str]:
+    """For closing a pending payout as not sent.
 
-    Returns the hash only when the transaction was mined and reverted. A mined
-    success, no answer, or no way to ask the chain all refuse the request.
+    With a broadcast hash, ask the chain once (bounded wait) and return the hash
+    only when that transaction was mined and reverted; a mined success, no
+    answer, or no way to ask the chain all refuse the request. Without a hash
+    the operator must confirm they checked the chain.
     """
     try:
-        tx_hash = await payout_guard.pending_tx_hash(event_id)
+        details = await payout_guard.pending_details(event_id)
     except KeyError:
         return None  # resolve_intent reports the missing row
+    tx_hash = details["tx_hash"]
     if not tx_hash:
+        if not confirm_not_broadcast:
+            raise HTTPException(
+                status_code=409,
+                detail="this payout has no recorded transaction hash. Check the chain first: confirm that no transaction from the payout wallet "
+                "to this recipient for this amount was broadcast (pending or mined). Then repeat the request with confirm_not_broadcast set to true.",
+            )
         return None
     try:
         transactor = await asyncio.to_thread(
@@ -766,10 +775,34 @@ async def _reverted_hash_for(event_id: str) -> Optional[str]:
     )
 
 
+async def _check_sent_hash(event_id: str, tx_hash: str) -> None:
+    """Refuse unless the chain shows this hash as a successful payout of this row's amount to this row's recipient."""
+    if not (settings.rpc_url and settings.contract_address):
+        raise HTTPException(status_code=409, detail="no RPC is configured, so the transaction cannot be checked and the payout cannot be closed as sent")
+    try:
+        details = await payout_guard.pending_details(event_id)
+    except KeyError:
+        return  # resolve_intent reports the missing or already final row
+    try:
+        await asyncio.to_thread(
+            verify_payout_tx,
+            tx_hash,
+            rpc_url=settings.rpc_url,
+            contract_address=settings.contract_address,
+            to_address=details["to_address"],
+            amount_units=details["amount_units"],
+        )
+    except PayoutMismatch as exc:
+        raise HTTPException(status_code=409, detail=f"{exc}; it does not match this payout")
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=f"transaction {tx_hash} could not be confirmed on the chain ({exc})")
+
+
 class ResolveRequest(BaseModel):
     event_id: str
     outcome: str  # "sent" or "not_sent"
     tx_hash: Optional[str] = None
+    confirm_not_broadcast: bool = False
 
 
 @app.post("/payouts/resolve", dependencies=[Depends(payout_guard.require_admin)])
@@ -786,7 +819,9 @@ async def resolve_payout(req: ResolveRequest):
         raise HTTPException(status_code=400, detail="outcome must be 'sent' or 'not_sent'")
     reverted_hash = None
     if req.outcome == "not_sent":
-        reverted_hash = await _reverted_hash_for(req.event_id)
+        reverted_hash = await _reverted_hash_for(req.event_id, req.confirm_not_broadcast)
+    else:
+        await _check_sent_hash(req.event_id, req.tx_hash)
     try:
         async with payout_guard.payout_lock():
             await payout_guard.resolve_intent(

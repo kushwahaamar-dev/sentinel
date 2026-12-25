@@ -56,6 +56,19 @@ class FakeTransactor:
             raise PayoutOutcomeUnknown("timed out", tx_hash=tx_hash)
 
 
+class FakeVerifier:
+    """Stands in for onchain.verify_payout_tx. error: None to accept, or an exception to raise."""
+
+    calls: list[dict] = []
+    error: Exception | None = None
+
+    @staticmethod
+    def verify(tx_hash, **kwargs):
+        FakeVerifier.calls.append({"tx_hash": tx_hash, **kwargs})
+        if FakeVerifier.error is not None:
+            raise FakeVerifier.error
+
+
 def make_event(n: int = 1) -> SourceEvent:
     return SourceEvent(
         source="usgs",
@@ -91,6 +104,9 @@ def env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(main, "settings", live)
     monkeypatch.setattr(main, "PayoutTransactor", FakeTransactor)
+    monkeypatch.setattr(main, "verify_payout_tx", FakeVerifier.verify)
+    FakeVerifier.calls = []
+    FakeVerifier.error = None
     monkeypatch.setattr(main.POLICY, "vault_balance_usdc", 10_000.0)
     monkeypatch.setattr(main.POLICY, "max_payout_usdc", 100)
     monkeypatch.setattr(

@@ -121,3 +121,45 @@ class PayoutTransactor:
             raise PayoutOutcomeUnknown(f"no receipt within {timeout}s: {exc}", tx_hash=tx_hash) from exc
         if receipt["status"] != 1:
             raise PayoutReverted(tx_hash)
+
+
+class PayoutMismatch(Exception):
+    """The transaction exists but is not the payout it was claimed to be."""
+
+
+VERIFY_RECEIPT_WAIT_SECONDS = 15
+
+
+def verify_payout_tx(
+    tx_hash: str,
+    *,
+    rpc_url: str,
+    contract_address: str,
+    to_address: str,
+    amount_units: int,
+    timeout: float = VERIFY_RECEIPT_WAIT_SECONDS,
+    w3: Optional[Web3] = None,
+) -> None:
+    """Return only if tx_hash is a successful disbursePayout on the payout contract for this recipient and amount.
+
+    Raises PayoutMismatch when the transaction is something else, and any
+    other exception when the chain cannot be asked or does not answer in time.
+    """
+    w3 = w3 or Web3(Web3.HTTPProvider(rpc_url))
+    contract = w3.eth.contract(address=Web3.to_checksum_address(contract_address), abi=UNIVERSAL_SENTINEL_ABI)
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=timeout, poll_latency=1)
+    if receipt["status"] != 1:
+        raise PayoutMismatch(f"transaction {tx_hash} was mined but failed")
+    tx = w3.eth.get_transaction(tx_hash)
+    if not tx["to"] or Web3.to_checksum_address(tx["to"]) != contract.address:
+        raise PayoutMismatch(f"transaction {tx_hash} was not sent to the payout contract")
+    try:
+        function, args = contract.decode_function_input(tx["input"])
+    except Exception as exc:
+        raise PayoutMismatch(f"transaction {tx_hash} is not a payout call") from exc
+    if function.fn_name != "disbursePayout":
+        raise PayoutMismatch(f"transaction {tx_hash} is not a payout call")
+    if Web3.to_checksum_address(args["to"]) != Web3.to_checksum_address(to_address):
+        raise PayoutMismatch(f"transaction {tx_hash} paid a different recipient")
+    if int(args["amount"]) != int(amount_units):
+        raise PayoutMismatch(f"transaction {tx_hash} paid a different amount")
