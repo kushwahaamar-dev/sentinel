@@ -1,6 +1,6 @@
 import { motion, AnimatePresence } from "framer-motion";
 import { AlertTriangle, MapPin, Users, CheckCircle, X, ExternalLink } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 type NGO = {
   id: string;
@@ -34,7 +34,6 @@ type DisasterAlert = {
 type Props = {
   alert: DisasterAlert | null;
   onClose: () => void;
-  apiUrl: string;
 };
 
 function getRegionName(lat: number, lon: number): string {
@@ -44,7 +43,7 @@ function getRegionName(lat: number, lon: number): string {
   return "Global";
 }
 
-export function DisasterAlert({ alert, onClose, apiUrl }: Props) {
+export function DisasterAlert({ alert, onClose }: Props) {
   const [showFullList, setShowFullList] = useState(false);
 
   if (!alert) return null;
@@ -69,7 +68,6 @@ export function DisasterAlert({ alert, onClose, apiUrl }: Props) {
             <X size={20} />
           </button>
 
-          {/* Header */}
           <div className="flex items-start gap-4 mb-6">
             <div className="p-3 rounded-xl glass bg-rose-500/10">
               <AlertTriangle className="text-rose-400" size={24} />
@@ -102,7 +100,6 @@ export function DisasterAlert({ alert, onClose, apiUrl }: Props) {
             </div>
           </div>
 
-          {/* Selected NGO */}
           {alert.selected_ngo && (
             <div className="mb-4 p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10">
               <div className="flex items-center gap-2 mb-2">
@@ -117,7 +114,6 @@ export function DisasterAlert({ alert, onClose, apiUrl }: Props) {
             </div>
           )}
 
-          {/* Eligible NGOs List */}
           <div className="mb-4">
             <button
               onClick={() => setShowFullList(!showFullList)}
@@ -180,7 +176,6 @@ export function DisasterAlert({ alert, onClose, apiUrl }: Props) {
             </AnimatePresence>
           </div>
 
-          {/* Transaction Hash */}
           {alert.tx_hash && (
             <div className="mb-4 p-3 rounded-lg border border-sky-500/30 bg-sky-500/10">
               <div className="text-[10px] uppercase tracking-[0.2em] text-sky-300 mb-1">Transaction Hash</div>
@@ -188,7 +183,6 @@ export function DisasterAlert({ alert, onClose, apiUrl }: Props) {
             </div>
           )}
 
-          {/* Footer */}
           <div className="text-[10px] text-slate-500 text-center pt-4 border-t border-white/5">
             {alert.payout_amount 
               ? "Payment processed autonomously • Funds transferred to verified NGO"
