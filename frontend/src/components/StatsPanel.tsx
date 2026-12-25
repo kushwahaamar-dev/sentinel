@@ -36,16 +36,18 @@ export function StatsPanel({ apiUrl }: Props) {
   const [open, setOpen] = useState(false);
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchStats = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch(`${apiUrl}/statistics`);
-      if (res.ok) {
-        setStats(await res.json());
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setStats(await res.json());
     } catch (e) {
       console.error("Failed to fetch stats:", e);
+      setError("Could not load statistics. Use refresh to retry.");
     } finally {
       setLoading(false);
     }
@@ -104,7 +106,6 @@ export function StatsPanel({ apiUrl }: Props) {
 
               {stats ? (
                 <div className="space-y-4">
-                  {/* Main Stats Grid */}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="glass rounded-xl p-4 border-l-2 border-l-emerald-500">
                       <div className="text-[10px] uppercase tracking-[0.1em] text-slate-400">Vault Balance</div>
@@ -124,7 +125,6 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Events by Type */}
                   <div className="glass rounded-xl p-4">
                     <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 mb-3">Events by Type</div>
                     <div className="flex gap-4">
@@ -147,7 +147,6 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Last Payout Info */}
                   {stats.last_payout && (
                     <div className="glass rounded-xl p-4 border-l-2 border-l-sky-500">
                       <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 mb-2">Last Payout</div>
@@ -163,7 +162,6 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   )}
 
-                  {/* System Status */}
                   <div className="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-white/5">
                     <div className="flex items-center gap-2">
                       <Clock size={12} />
@@ -177,6 +175,8 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   </div>
                 </div>
+              ) : error && !loading ? (
+                <div className="flex items-center justify-center h-40 text-sm text-rose-300">{error}</div>
               ) : (
                 <div className="flex items-center justify-center h-40">
                   <RefreshCw size={24} className="animate-spin text-neon" />

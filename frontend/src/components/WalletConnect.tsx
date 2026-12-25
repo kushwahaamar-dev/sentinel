@@ -98,7 +98,6 @@ export function WalletConnect({ mode, log }: Props) {
               }
   };
 
-  // Only surface this UX in LIVE mode as requested
   if (mode !== "LIVE") return null;
 
   return (

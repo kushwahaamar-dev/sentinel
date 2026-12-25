@@ -24,16 +24,18 @@ export function PolicyViewer({ apiUrl }: Props) {
   const [open, setOpen] = useState(false);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchPolicy = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch(`${apiUrl}/policy`);
-      if (res.ok) {
-        setPolicy(await res.json());
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setPolicy(await res.json());
     } catch (e) {
       console.error("Failed to fetch policy:", e);
+      setError("Could not load the policy. Use refresh to retry.");
     } finally {
       setLoading(false);
     }
@@ -92,7 +94,6 @@ export function PolicyViewer({ apiUrl }: Props) {
 
               {policy ? (
                 <div className="space-y-5">
-                  {/* Vault Info */}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="glass rounded-xl p-4 border-l-2 border-l-emerald-500">
                       <div className="text-[10px] uppercase tracking-[0.1em] text-slate-400">Vault Balance</div>
@@ -104,7 +105,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Parametric Triggers */}
                   <div>
                     <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 mb-3">Parametric Triggers</div>
                     <div className="space-y-2">
@@ -143,7 +143,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* AI Config */}
                   <div className="glass rounded-xl p-4">
                     <div className="flex items-center gap-2 mb-3">
                       <Cpu size={14} className="text-neon" />
@@ -155,7 +154,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* Data Sources */}
                   <div className="glass rounded-xl p-4">
                     <div className="flex items-center gap-2 mb-3">
                       <Database size={14} className="text-sky-400" />
@@ -168,7 +166,6 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
 
-                  {/* High Risk Zones */}
                   <div className="glass rounded-xl p-4">
                     <div className="flex items-center gap-2 mb-3">
                       <MapPin size={14} className="text-rose-400" />
@@ -181,6 +178,8 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
                 </div>
+              ) : error && !loading ? (
+                <div className="flex items-center justify-center h-40 text-sm text-rose-300">{error}</div>
               ) : (
                 <div className="flex items-center justify-center h-40">
                   <RefreshCw size={24} className="animate-spin text-neon" />

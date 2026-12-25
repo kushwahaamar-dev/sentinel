@@ -1,16 +1,7 @@
 import Globe, { GlobeMethods } from "react-globe.gl";
 import { useEffect, useRef, useState, useMemo } from "react";
 import * as THREE from "three";
-
-type SentinelEvent = {
-  id: string;
-  lat: number;
-  lon: number;
-  type: "earthquake" | "fire" | "storm";
-  label: string;
-  txHash?: string;
-  rawData?: any;
-};
+import { SentinelEvent } from "../types";
 
 const colorMap: Record<SentinelEvent["type"], string> = {
   earthquake: "#ff3366",
@@ -40,7 +31,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
   const [mounted, setMounted] = useState(false);
   const [dimensions, setDimensions] = useState({ width: 900, height: 600 });
 
-  // Update dimensions based on container size
   useEffect(() => {
     const updateDimensions = () => {
       if (containerRef.current) {
@@ -57,7 +47,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
     return () => window.removeEventListener('resize', updateDimensions);
   }, []);
 
-  // Generate random arcs for "network traffic" effect
   const arcsData = useMemo(() => {
     const arcs = [];
     for (let i = 0; i < NODES.length; i++) {
@@ -81,15 +70,12 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
     setMounted(true);
     if (!globeRef.current) return;
 
-    // Initial Camera Pos
     globeRef.current.pointOfView({ lat: 20, lng: 0, altitude: 2.2 }, 1000);
 
-    // Auto-rotate
     globeRef.current.controls().autoRotate = true;
     globeRef.current.controls().autoRotateSpeed = 0.5;
     globeRef.current.controls().enableZoom = false;
 
-    // Add Starfield
     const scene = globeRef.current.scene();
     const starGeometry = new THREE.BufferGeometry();
     const starMaterial = new THREE.PointsMaterial({ color: 0xffffff, size: 0.7 }); // tiny stars
@@ -103,6 +89,11 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
     const stars = new THREE.Points(starGeometry, starMaterial);
     scene.add(stars);
 
+    return () => {
+      scene.remove(stars);
+      starGeometry.dispose();
+      starMaterial.dispose();
+    };
   }, []);
 
   // Update camera if event happens
@@ -150,7 +141,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
             }
         }}
 
-        // Network Arcs
         arcsData={arcsData}
         arcColor="color"
         arcDashLength={0.5}
@@ -159,7 +149,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
         arcDashAnimateTime={2000}
         arcStroke={0.5}
 
-        // Sentinel Nodes (Hex)
         labelsData={[
             ...events.map(ev => ({
                 ...ev, // Pass full event data for click handler
@@ -192,7 +181,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
         labelSize={(d: any) => d.size}
         labelDotRadius={(d: any) => d.dot}
 
-        // Event Rings
         ringsData={ringsData}
         ringColor={(d: any) => d.color}
         ringMaxRadius={(d: any) => d.maxR}
@@ -202,7 +190,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
         // Custom 3D Objects for Events (Vertical Beams)
         customLayerData={customLayerData}
         customThreeObject={(d: any) => {
-            // A vertical beam indicating the event
             const geometry = new THREE.CylinderGeometry(0.2, 0.2, 8, 8);
             geometry.translate(0, 4, 0); // Shift up so it sits on surface
             const material = new THREE.MeshBasicMaterial({ 
@@ -216,7 +203,6 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
         customThreeObjectUpdate={(obj, d: any) => {
             Object.assign(obj.position, globeRef.current?.getCoords(d.lat, d.lon, 0.01));
         }}
-        // Handle clicks on the beams
         onCustomLayerClick={(obj: any, event: MouseEvent) => {
              // obj is the data item (the event)
              onEventClick(obj as SentinelEvent);

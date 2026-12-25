@@ -12,30 +12,11 @@ import { SourceStatus } from "./components/SourceStatus";
 import { ModeToggle } from "./components/ModeToggle";
 import { ToastContainer, createToast, ToastType } from "./components/Toast";
 import { DisasterAlert } from "./components/DisasterAlert";
+import { SentinelEvent, Decision } from "./types";
 import { soundEngine } from "./utils/sounds";
 import { mergeLogs, EMPTY_CURSOR, LogCursor } from "./utils/mergeLogs";
+import { txExplorerUrl } from "./utils/explorer";
 import { ShieldCheck, Loader2, ExternalLink, RefreshCw } from "lucide-react";
-
-type SentinelEvent = {
-  id: string;
-  lat: number;
-  lon: number;
-  type: "earthquake" | "fire" | "storm";
-  label: string;
-  txHash?: string;
-  rawData?: any;
-  source?: string;
-  disaster_type?: string;
-  description?: string;
-};
-
-type Decision = {
-  decision: "PAYOUT" | "DENY";
-  confidence_score: number;
-  reasoning: string;
-  payout_amount_usdc: string;
-  tx_hash?: string;
-};
 
 type Toast = {
   id: string;
@@ -54,8 +35,39 @@ const getApiUrl = () => {
   return url.replace(/\/+$/, ""); // Remove trailing slashes
 };
 const API_URL = getApiUrl();
-const ETHERSCAN_BASE = "https://etherscan.io/tx/";
-const SOLSCAN_BASE = "https://solscan.io/tx/";
+
+const NGO_REASON_FALLBACK = "Selected based on region match and disaster type support";
+
+const fetchEligibleNgos = (disasterType: string, location: [number, number], severity?: string) =>
+  fetch(`${API_URL}/ngos/eligible`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ disaster_type: disasterType, location, severity }),
+  })
+    .then(res => res.json())
+    .catch(err => {
+      console.error("Failed to fetch eligible NGOs:", err);
+      return null;
+    });
+
+const buildDisasterAlert = (
+  base: { id: string; disaster_type: string; description: string; location: [number, number]; severity?: string },
+  lastPayout: any,
+  decision: Decision,
+  ngoData: any,
+) => ({
+  ...base,
+  timestamp: lastPayout.timestamp,
+  eligible_ngos: ngoData?.eligible || [],
+  selected_ngo: {
+    id: ngoData?.selected?.id || "",
+    name: lastPayout.ngo_name,
+    address: lastPayout.ngo_address,
+    reason: ngoData?.selected?.reason || NGO_REASON_FALLBACK,
+  },
+  payout_amount: decision.payout_amount_usdc,
+  tx_hash: decision.tx_hash,
+});
 
 export default function App() {
   const [events, setEvents] = useState<SentinelEvent[]>([]);
@@ -66,11 +78,11 @@ export default function App() {
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<SentinelEvent | null>(null);
   const [mode, setMode] = useState<"LIVE" | "MOCK" | "UNKNOWN">("UNKNOWN");
+  const [aiModel, setAiModel] = useState("AI model");
   const [liveBooted, setLiveBooted] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [lastPollTime, setLastPollTime] = useState<Date | null>(null);
   const [disasterAlert, setDisasterAlert] = useState<any>(null);
-  const [processedEventIds, setProcessedEventIds] = useState<Set<string>>(new Set());
 
   const addToast = useCallback((type: ToastType, message: string) => {
     setToasts(prev => [...prev, createToast(type, message)]);
@@ -89,7 +101,6 @@ export default function App() {
     });
   }, []);
 
-  // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (mode !== "MOCK") return;
@@ -117,11 +128,11 @@ export default function App() {
     logLine("SYSTEM: INITIALIZING UNIVERSAL SENTINEL...", "ok");
     soundEngine.play("scan");
     
-    // Check backend health
     fetch(`${API_URL}/status`)
       .then(res => res.json())
       .then(data => {
         setMode(data.mode === "LIVE" ? "LIVE" : "MOCK");
+        if (data.ai_model) setAiModel(data.ai_model);
         setVaultBalance(data.vault_balance || 10000);
         logLine(`BACKEND: ONLINE [${data.mode}]`, "ok");
         soundEngine.play("success");
@@ -136,7 +147,6 @@ export default function App() {
         addToast("error", "Failed to connect to backend server");
       });
 
-    // Get User Location
     if (navigator.geolocation) {
         navigator.geolocation.getCurrentPosition((pos) => {
             const { latitude, longitude } = pos.coords;
@@ -154,7 +164,6 @@ export default function App() {
     if (mode !== "LIVE") return;
 
     let cancelled = false;
-    let previousEventCount = events.length;
 
     const mapEventType = (dtRaw: string): SentinelEvent["type"] => {
       const dt = (dtRaw || "").toLowerCase();
@@ -234,7 +243,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(t);
     };
-  }, [mode, liveBooted, logLine, addToast, processedEventIds]);
+  }, [mode, liveBooted, logLine, addToast]);
 
   const refreshStats = useCallback(async () => {
     try {
@@ -268,7 +277,6 @@ export default function App() {
       
       const data = await res.json();
       
-      // Process results
       if (data.results && data.results.length > 0) {
         const result = data.results[0];
         const evt = result.event;
@@ -282,7 +290,6 @@ export default function App() {
 
         soundEngine.play("alert");
 
-        // 1. Plot Event
         const newEvent: SentinelEvent = {
             id: `evt-${Date.now()}`,
             lat: evt.location[0],
@@ -321,60 +328,22 @@ export default function App() {
                   
                   // Show disaster alert pop-up with payment receipt and NGO info (MOCK mode)
                   if (stats.last_payout && mode === "MOCK") {
-                    // Fetch eligible NGOs for this disaster
-                    fetch(`${API_URL}/ngos/eligible`, {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        disaster_type: evt.disaster_type,
-                        location: [evt.location[0], evt.location[1]],
-                        severity: evt.raw?.severity,
-                      }),
-                    })
-                      .then(res => res.json())
+                    fetchEligibleNgos(evt.disaster_type, [evt.location[0], evt.location[1]], evt.raw?.severity)
                       .then(ngoData => {
                         // Show pop-up after a short delay (2 seconds after payout)
                         setTimeout(() => {
-                          setDisasterAlert({
-                            id: newEvent.id,
-                            disaster_type: evt.disaster_type,
-                            description: evt.description,
-                            location: [evt.location[0], evt.location[1]],
-                            severity: evt.raw?.severity,
-                            timestamp: stats.last_payout.timestamp,
-                            eligible_ngos: ngoData.eligible || [],
-                            selected_ngo: {
-                              id: ngoData.selected?.id || "",
-                              name: stats.last_payout.ngo_name,
-                              address: stats.last_payout.ngo_address,
-                              reason: ngoData.selected?.reason || "Selected based on region match and disaster type support"
+                          setDisasterAlert(buildDisasterAlert(
+                            {
+                              id: newEvent.id,
+                              disaster_type: evt.disaster_type,
+                              description: evt.description,
+                              location: [evt.location[0], evt.location[1]],
+                              severity: evt.raw?.severity,
                             },
-                            payout_amount: ai.payout_amount_usdc,
-                            tx_hash: ai.tx_hash,
-                          });
-                        }, 2000);
-                      })
-                      .catch(err => {
-                        console.error("Failed to fetch eligible NGOs:", err);
-                        // Still show pop-up with basic info
-                        setTimeout(() => {
-                          setDisasterAlert({
-                            id: newEvent.id,
-                            disaster_type: evt.disaster_type,
-                            description: evt.description,
-                            location: [evt.location[0], evt.location[1]],
-                            severity: evt.raw?.severity,
-                            timestamp: stats.last_payout.timestamp,
-                            eligible_ngos: [],
-                            selected_ngo: {
-                              id: "",
-                              name: stats.last_payout.ngo_name,
-                              address: stats.last_payout.ngo_address,
-                              reason: "Selected based on region match and disaster type support"
-                            },
-                            payout_amount: ai.payout_amount_usdc,
-                            tx_hash: ai.tx_hash,
-                          });
+                            stats.last_payout,
+                            ai,
+                            ngoData,
+                          ));
                         }, 2000);
                       });
                   }
@@ -425,60 +394,26 @@ export default function App() {
         
         // Show disaster alert pop-up with payment receipt and NGO info
         if (stats.last_payout && selectedEvent) {
-          // Fetch eligible NGOs for this disaster
-          fetch(`${API_URL}/ngos/eligible`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              disaster_type: selectedEvent.disaster_type || selectedEvent.type,
-              location: [selectedEvent.lat, selectedEvent.lon],
-              severity: selectedEvent.rawData?.severity,
-            }),
-          })
-            .then(res => res.json())
+          fetchEligibleNgos(
+            selectedEvent.disaster_type || selectedEvent.type,
+            [selectedEvent.lat, selectedEvent.lon],
+            selectedEvent.rawData?.severity,
+          )
             .then(ngoData => {
               // Show pop-up after a short delay (2 seconds after payout)
               setTimeout(() => {
-                setDisasterAlert({
-                  id: selectedEvent.id,
-                  disaster_type: selectedEvent.disaster_type || selectedEvent.type,
-                  description: selectedEvent.description || selectedEvent.label,
-                  location: [selectedEvent.lat, selectedEvent.lon],
-                  severity: selectedEvent.rawData?.severity,
-                  timestamp: stats.last_payout.timestamp,
-                  eligible_ngos: ngoData.eligible || [],
-                  selected_ngo: {
-                    id: ngoData.selected?.id || "",
-                    name: stats.last_payout.ngo_name,
-                    address: stats.last_payout.ngo_address,
-                    reason: ngoData.selected?.reason || "Selected based on region match and disaster type support"
+                setDisasterAlert(buildDisasterAlert(
+                  {
+                    id: selectedEvent.id,
+                    disaster_type: selectedEvent.disaster_type || selectedEvent.type,
+                    description: selectedEvent.description || selectedEvent.label,
+                    location: [selectedEvent.lat, selectedEvent.lon],
+                    severity: selectedEvent.rawData?.severity,
                   },
-                  payout_amount: result.payout_amount_usdc,
-                  tx_hash: result.tx_hash,
-                });
-              }, 2000);
-            })
-            .catch(err => {
-              console.error("Failed to fetch eligible NGOs:", err);
-              // Still show pop-up with basic info
-              setTimeout(() => {
-                setDisasterAlert({
-                  id: selectedEvent.id,
-                  disaster_type: selectedEvent.disaster_type || selectedEvent.type,
-                  description: selectedEvent.description || selectedEvent.label,
-                  location: [selectedEvent.lat, selectedEvent.lon],
-                  severity: selectedEvent.rawData?.severity,
-                  timestamp: stats.last_payout.timestamp,
-                  eligible_ngos: [],
-                  selected_ngo: {
-                    id: "",
-                    name: stats.last_payout.ngo_name,
-                    address: stats.last_payout.ngo_address,
-                    reason: "Selected based on region match and disaster type support"
-                  },
-                  payout_amount: result.payout_amount_usdc,
-                  tx_hash: result.tx_hash,
-                });
+                  stats.last_payout,
+                  result,
+                  ngoData,
+                ));
               }, 2000);
             });
         }
@@ -500,12 +435,10 @@ export default function App() {
     setEvents([]);
     setLiveBooted(false);
     setDisasterAlert(null); // Clear any existing pop-up when switching modes
-    setProcessedEventIds(new Set()); // Reset processed events
     logLine(`MODE SWITCHED TO: ${newMode}`, "ok");
     addToast("info", `Switched to ${newMode} mode`);
     soundEngine.play("success");
     
-    // Refresh status
     fetch(`${API_URL}/status`)
       .then(res => res.json())
       .then(data => {
@@ -546,7 +479,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-ocean text-slate-900 font-mono">
-      {/* Top Navigation Bar */}
       <div className="fixed top-0 left-0 right-0 z-40 glass border-b border-slate-200/70">
         <div className="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -560,7 +492,6 @@ export default function App() {
           </div>
           
           <div className="flex items-center gap-2">
-            {/* Mode Toggle - Prominent position */}
             <ModeToggle mode={mode} onModeChange={handleModeChange} apiUrl={API_URL} />
             
             <div className="w-px h-6 bg-slate-200 mx-1" />
@@ -573,7 +504,6 @@ export default function App() {
       </div>
 
       <div className="mx-auto flex max-w-7xl flex-col gap-6 px-6 pt-20 pb-6 lg:flex-row h-[calc(100vh-5rem)] relative z-10">
-        {/* Left Panel: Globe */}
         <div className="w-full lg:w-8/12 h-full relative flex-1">
           <div className="absolute top-4 left-4 z-10 pointer-events-none">
              <div className="text-xs uppercase tracking-[0.2em] text-emerald-600 mb-1">Live Feed</div>
@@ -592,10 +522,8 @@ export default function App() {
           />
         </div>
 
-        {/* Right Panel: HUD */}
         <div className="flex w-full flex-col gap-4 lg:w-4/12 overflow-y-auto pb-4">
           
-          {/* Header Card */}
           <div className="glass rounded-2xl border border-white/10 p-5">
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div className="glass rounded-xl p-4 border-l-2 border-l-emerald-500">
@@ -615,7 +543,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* AI Decision Card */}
             <div className="mt-5">
               <div className="text-xs uppercase tracking-[0.2em] text-emerald-300 mb-2">AI Assessment</div>
               <div className="glass rounded-xl border border-white/10 p-4 relative overflow-hidden">
@@ -629,7 +556,7 @@ export default function App() {
                   {processing ? (
                     <div className="flex items-center gap-2">
                        <Loader2 className="h-4 w-4 animate-spin text-neon" />
-                       <span className="text-neon">Gemini 1.5 Flash analyzing data...</span>
+                       <span className="text-neon">{aiModel} analyzing data...</span>
                     </div>
                   ) : decision?.reasoning || "System standing by for telemetry."}
                 </div>
@@ -651,7 +578,7 @@ export default function App() {
                   <div className="mt-3 pt-3 border-t border-white/10">
                     <a
                       className="flex items-center gap-2 text-xs text-neon hover:text-white transition-colors group"
-                      href={`${decision.tx_hash.startsWith("0x") ? ETHERSCAN_BASE : SOLSCAN_BASE}${decision.tx_hash}`}
+                      href={txExplorerUrl(decision.tx_hash)}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -671,7 +598,6 @@ export default function App() {
         </div>
       </div>
 
-      {/* Toast Notifications */}
       <ToastContainer toasts={toasts} onRemove={removeToast} />
 
       <AnimatePresence>
@@ -691,7 +617,6 @@ export default function App() {
         <DisasterAlert
           alert={disasterAlert}
           onClose={() => setDisasterAlert(null)}
-          apiUrl={API_URL}
         />
       )}
 

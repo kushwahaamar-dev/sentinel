@@ -29,9 +29,7 @@ _VERCEL_LABEL = st.text(alphabet=string.ascii_lowercase + string.digits + "-", m
 )
 
 
-# ---------------------------------------------------------------------------
 # 1. Bug-history: CORS origin allowlist (commits af824ea, 8f0bbe0, 9e1292a)
-# ---------------------------------------------------------------------------
 
 @given(sub=_VERCEL_LABEL, trailing=st.booleans())
 @h_settings(max_examples=100)
@@ -49,9 +47,7 @@ def test_cors_rejects_vercel_suffix_spoofing(sub: str, suffix: str):
     assert not is_allowed_cors_origin(insecure)
 
 
-# ---------------------------------------------------------------------------
 # 2. Bug-history: Double-slash API URL sanitization (commits 933440b, 22cc947)
-# ---------------------------------------------------------------------------
 
 @given(
     scheme=st.sampled_from(["https://", "http://"]),
@@ -70,9 +66,7 @@ def test_sanitize_api_url_never_produces_double_slash(scheme: str, host: str, sl
     assert "//" not in after_scheme
 
 
-# ---------------------------------------------------------------------------
 # 3. Bug-history: NGO verification, address validation & region routing (3f3b30f)
-# ---------------------------------------------------------------------------
 
 @given(
     disaster=st.sampled_from(["earthquake", "fire", "volcano", "storm", "hurricane", "flood", "tsunami"]),
@@ -125,9 +119,7 @@ def test_validate_address_fail_closed_for_arbitrary_strings(raw: str):
         assert err is not None
 
 
-# ---------------------------------------------------------------------------
 # 4. Core Smart Treasury & AI Authorization Fail-Closed Invariants
-# ---------------------------------------------------------------------------
 
 @given(
     auth=st.text(min_size=0, max_size=12),
@@ -222,7 +214,6 @@ def test_treasury_conservation_across_payout_sequence(
         balance = max(0.0, balance - paid)
         total_disbursed += paid
 
-    assert balance >= 0.0
     assert total_disbursed <= initial_balance + 0.05 * len(requests)
 
 
@@ -244,3 +235,40 @@ def test_event_bucket_and_id_properties(source: str, disaster: str, desc: str, l
     assert len(eid1) == 16
     assert eid1 == eid2
     int(eid1, 16)
+
+
+# GDACS event codes must land in a real trigger bucket and match NGO types.
+
+class _FakeResponse:
+    def __init__(self, text: str):
+        self.text = text
+
+    def raise_for_status(self) -> None:
+        pass
+
+
+class _FakeClient:
+    def __init__(self, text: str):
+        self._text = text
+
+    def get(self, *args, **kwargs):
+        return _FakeResponse(self._text)
+
+
+def test_gdacs_event_codes_map_to_buckets_and_ngos():
+    from backend.services.ingestion import IngestionSwitchboard
+
+    items = "".join(
+        f"""<item><gdacs:eventtype>{code.upper()}</gdacs:eventtype><gdacs:alertlevel>Red</gdacs:alertlevel>
+        <georss:point>10.0 20.0</georss:point><description>d</description></item>"""
+        for code in ("tc", "wf", "eq")
+    )
+    xml = (
+        '<rss xmlns:gdacs="http://www.gdacs.org" xmlns:georss="http://www.georss.org/georss">'
+        f"<channel>{items}</channel></rss>"
+    )
+    events, _ = IngestionSwitchboard(client=_FakeClient(xml)).fetch_gdacs()
+    buckets = {e.disaster_type: trigger_bucket(e.disaster_type) for e in events}
+    assert set(buckets.values()) == {"storm", "fire", "quake"}
+    for e in events:
+        assert _NGO_MGR.select_recipient(e.disaster_type, e.location) is not None

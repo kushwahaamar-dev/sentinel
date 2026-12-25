@@ -16,6 +16,8 @@ from backend.config import get_settings
 from backend import payout_guard
 from backend.database import SentinelEventDB, SentinelLog, get_session, init_db
 from backend.policy import (
+    ALLOWED_CORS_ORIGINS,
+    VERCEL_ORIGIN_RE,
     DEFAULT_INITIAL_VAULT_USDC,
     compute_event_id,
     enforce_decision_policy,
@@ -153,12 +155,8 @@ app = FastAPI(title="Universal Sentinel API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://sentinel-sigma-five.vercel.app",
-        "https://sentinel-sigma-five.vercel.app/",
-        "http://localhost:5173",
-    ],
-    allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.vercel\.app/?$",
+    allow_origins=list(ALLOWED_CORS_ORIGINS),
+    allow_origin_regex=VERCEL_ORIGIN_RE.pattern,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -210,6 +208,7 @@ async def get_status():
 
         return {
             "mode": settings.sentinel_mode,
+            "ai_model": settings.gemini_model,
             "processing": False,
             "logs": [{"id": l.id, "text": l.text, "status": l.status} for l in reversed(logs)],
             "vault_balance": max(0.0, POLICY.vault_balance_usdc - spent),
@@ -338,7 +337,6 @@ async def _run_pipeline(event: SourceEvent, allow_real_tx: bool):
     ngo_selected = ngo_manager.select_recipient(
         disaster_type=event.disaster_type,
         location=event.location,
-        severity=event.severity,
     )
     if not ngo_selected:
         await _append_logs(
@@ -729,7 +727,7 @@ async def get_policy():
             "triggers": POLICY.triggers,
             "high_risk_zones": POLICY.high_risk_zones,
             "ai_confidence_threshold": POLICY.ai_confidence_threshold,
-            "ai_model": "gemini-1.5-flash",
+            "ai_model": settings.gemini_model,
             "data_sources": ["GDACS", "NASA EONET", "NOAA NWS"],
         }
 
@@ -952,7 +950,6 @@ async def get_eligible_ngos(req: EligibleNGOsRequest):
     eligible, selected = ngo_manager.get_eligible(
         disaster_type=req.disaster_type,
         location=(req.location[0], req.location[1]),
-        severity=req.severity,
     )
     return {
         "eligible": eligible,

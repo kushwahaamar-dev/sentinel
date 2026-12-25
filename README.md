@@ -110,6 +110,7 @@ Open `http://localhost:5173`
 ### Required for Basic Operation
 - `SENTINEL_MODE` — `MOCK` (offline demos) or `LIVE` (real APIs)
 - `GEMINI_API_KEY` — Google AI Studio API key (optional, uses fallback if missing)
+- `GEMINI_MODEL` — Gemini model id (optional, defaults to `gemini-2.5-flash`)
 
 ### Required for LIVE Blockchain Transactions
 - `SENTINEL_PRIVATE_KEY` — EVM private key for AI agent wallet (0x...)
@@ -289,8 +290,7 @@ universal-sentinel/
 │   ├── services/
 │   │   ├── ingestion.py        # Observer (API polling)
 │   │   ├── onchain.py          # Blockchain transaction executor
-│   │   ├── ngo_manager.py      # NGO verification & selection
-│   │   └── onchain_solana.py   # Solana alternative (optional)
+│   │   └── ngo_manager.py      # NGO verification & selection
 │   └── data/
 │       ├── scenarios.json      # MOCK mode scenarios
 │       └── ngos.json           # Pre-verified NGO wallets

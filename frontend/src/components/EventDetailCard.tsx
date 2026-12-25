@@ -2,40 +2,21 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { X, AlertTriangle, Activity, Thermometer, Wind, MapPin, Zap, Loader2, CheckCircle, ExternalLink } from "lucide-react";
 import { soundEngine } from "../utils/sounds";
-
-type SentinelEvent = {
-  id: string;
-  lat: number;
-  lon: number;
-  type: "earthquake" | "fire" | "storm";
-  label: string;
-  txHash?: string;
-  rawData?: any;
-  source?: string;
-  disaster_type?: string;
-  description?: string;
-};
-
-type AnalysisResult = {
-  decision: "PAYOUT" | "DENY";
-  confidence_score: number;
-  reasoning: string;
-  payout_amount_usdc: string;
-  tx_hash?: string;
-};
+import { txExplorerUrl } from "../utils/explorer";
+import { SentinelEvent, Decision } from "../types";
 
 type Props = {
   event: SentinelEvent;
   onClose: () => void;
   mode: "LIVE" | "MOCK" | string;
   apiUrl: string;
-  onAnalysisComplete?: (result: AnalysisResult) => void;
+  onAnalysisComplete?: (result: Decision) => void;
 };
 
 export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComplete }: Props) {
   const [showRaw, setShowRaw] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
-  const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
+  const [analysisResult, setAnalysisResult] = useState<Decision | null>(null);
 
   const getIcon = () => {
     switch (event.type) {
@@ -61,10 +42,7 @@ export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComple
       alert("No payout transaction associated with this event yet.");
       return;
     }
-    const url = hash.startsWith("0x")
-      ? `https://etherscan.io/tx/${hash}`
-      : `https://solscan.io/tx/${hash}`;
-    window.open(url, "_blank");
+    window.open(txExplorerUrl(hash), "_blank");
   };
 
   const runAnalysis = async () => {
@@ -154,7 +132,6 @@ export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComple
           </div>
         </div>
 
-        {/* Analysis Result Section */}
         {analysisResult ? (
           <motion.div
             initial={{ opacity: 0, y: 10 }}
@@ -210,7 +187,6 @@ export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComple
         )}
 
         <div className="mt-6 flex flex-col gap-2">
-          {/* Analyze Button - Only in LIVE mode and not yet analyzed */}
           {mode === "LIVE" && !analysisResult && (
             <button
               onClick={runAnalysis}
@@ -243,7 +219,7 @@ export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComple
               {showRaw ? "Hide Raw Data" : "Raw Data"}
             </button>
             <button 
-              onClick={() => openExplorer()}
+              onClick={() => openExplorer(analysisResult?.tx_hash)}
               className={`flex-1 text-xs uppercase tracking-wider py-3 rounded-lg border transition ${
                 event.txHash || analysisResult?.tx_hash
                   ? "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/30 cursor-pointer" 

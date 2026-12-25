@@ -26,14 +26,7 @@ _NWS_POINT_RE = re.compile(
 
 GDACS_RSS_URL = "https://www.gdacs.org/xml/rss.xml"
 EONET_URL = "https://eonet.gsfc.nasa.gov/api/v3/events"
-OWM_ONECALL_URL = "https://api.openweathermap.org/data/3.0/onecall"
 NWS_ALERTS_URL = "https://api.weather.gov/alerts/active"
-
-HIGH_RISK_ZONES: List[Dict[str, Any]] = [
-    {"name": "Miami", "lat": 25.7617, "lon": -80.1918},
-    {"name": "Tokyo", "lat": 35.6764, "lon": 139.6500},
-    {"name": "Manila", "lat": 14.5995, "lon": 120.9842},
-]
 
 HIGH_RISK_ZONES_US: List[Dict[str, Any]] = [
     {"name": "Miami", "lat": 25.7617, "lon": -80.1918},
@@ -108,6 +101,18 @@ class IngestionResult:
     logs: List[str] = field(default_factory=list)
 
 
+# GDACS reports two-letter event codes; the policy buckets and NGO matching work on words.
+GDACS_EVENT_TYPES = {
+    "eq": "earthquake",
+    "tc": "tropical storm",
+    "fl": "flood",
+    "vo": "volcano",
+    "wf": "wildfire",
+    "dr": "drought",
+    "ts": "tsunami",
+}
+
+
 class IngestionSwitchboard:
     """Route between live sources and mock scenarios based on SENTINEL_MODE."""
 
@@ -161,6 +166,7 @@ class IngestionSwitchboard:
                 continue
 
             event_type = (item.findtext("gdacs:eventtype", default="unknown", namespaces=ns) or "").lower()
+            event_type = GDACS_EVENT_TYPES.get(event_type, event_type)
             description = item.findtext("description", default="").strip()
             gdacs_id = (item.findtext("gdacs:eventid", default="", namespaces=ns) or "").strip()
 
@@ -218,7 +224,6 @@ class IngestionSwitchboard:
                     latest_ts = ts
                     latest_geom = geom
 
-            # Include events updated within the last 7 days
             if latest_geom is None or latest_ts is None or latest_ts < week_ago:
                 continue
 
@@ -228,7 +233,6 @@ class IngestionSwitchboard:
             except Exception:
                 continue
 
-            # Determine severity based on how recent the update is
             if latest_ts >= day_ago:
                 severity = "active"
             else:
@@ -245,49 +249,6 @@ class IngestionSwitchboard:
             )
 
         status = f"EONET: {len(events)} events" if events else "EONET: Quiet"
-        return events, status
-
-    def fetch_owm(self) -> Tuple[List[SourceEvent], str]:
-        settings = self.settings
-        if not settings.owm_api_key:
-            return [], "OWM: Missing API key"
-
-        events: List[SourceEvent] = []
-        failures = 0
-        last_exc: Optional[Exception] = None
-        for zone in HIGH_RISK_ZONES:
-            try:
-                response = self.client.get(
-                    OWM_ONECALL_URL,
-                    params={"lat": zone["lat"], "lon": zone["lon"], "appid": settings.owm_api_key},
-                )
-                response.raise_for_status()
-                data = response.json()
-            except Exception as exc:
-                logger.warning("OWM signal lost for %s: %s", zone["name"], exc)
-                failures += 1
-                last_exc = exc
-                continue
-
-            for alert in data.get("alerts", []) or []:
-                headline = alert.get("event", "").lower()
-                description = alert.get("description", "")
-                if "warning" in headline or "evacuation" in description.lower():
-                    events.append(
-                        SourceEvent(
-                            source="owm",
-                            disaster_type="storm",
-                            description=description or headline,
-                            location=(zone["lat"], zone["lon"]),
-                            raw={"sender": alert.get("sender_name"), "start": alert.get("start"), "end": alert.get("end")},
-                            severity=alert.get("event"),
-                        )
-                    )
-
-        if failures == len(HIGH_RISK_ZONES):
-            status = _http_status_label("OWM", last_exc) if last_exc else "OWM: Signal Lost"
-        else:
-            status = f"OWM: {len(events)} alerts" if events else "OWM: No warnings"
         return events, status
 
     @staticmethod

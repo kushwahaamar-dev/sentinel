@@ -30,7 +30,6 @@ const borderColors: Record<ToastType, string> = {
   info: "border-l-sky-500",
 };
 
-// Auto-dismiss hook
 function useAutoDismiss(id: string, duration: number, onRemove: (id: string) => void) {
   useEffect(() => {
     const timer = setTimeout(() => onRemove(id), duration);
@@ -78,7 +77,6 @@ export function ToastContainer({ toasts, onRemove }: Props) {
   );
 }
 
-// Toast creation helper
 let toastId = 0;
 export const createToast = (type: ToastType, message: string, duration?: number): ToastData => ({
   id: `toast-${++toastId}`,
