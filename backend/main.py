@@ -186,7 +186,7 @@ async def get_status():
         return {
             "mode": settings.sentinel_mode,
             "processing": False,
-            "logs": [{"text": l.text, "status": l.status} for l in reversed(logs)],
+            "logs": [{"id": l.id, "text": l.text, "status": l.status} for l in reversed(logs)],
             "vault_balance": max(0.0, POLICY.vault_balance_usdc - spent),
             "last_payout": last_payout_info,
         }

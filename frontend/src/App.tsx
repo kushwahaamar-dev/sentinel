@@ -515,7 +515,7 @@ export default function App() {
 
   // Poll for logs regularly to show NGO info and other backend logs (only new ones)
   useEffect(() => {
-    let lastLogCount = 0;
+    let lastLogId = 0;
     
     const pollLogs = async () => {
       try {
@@ -523,9 +523,10 @@ export default function App() {
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.logs) && data.logs.length > 0) {
-            // Only add new logs (logs that appeared since last poll)
-            const newLogs = data.logs.slice(lastLogCount);
-            lastLogCount = data.logs.length;
+            // Only add new logs (logs that appeared since last poll). /status returns a
+            // fixed window of the latest 50 rows, so track ids rather than the array length.
+            const newLogs = data.logs.filter((l: any) => l.id > lastLogId);
+            lastLogId = Math.max(lastLogId, ...data.logs.map((l: any) => l.id ?? 0));
             
             if (newLogs.length > 0) {
               setLogs(prev => {
