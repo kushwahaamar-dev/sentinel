@@ -162,6 +162,7 @@ class IngestionSwitchboard:
 
             event_type = (item.findtext("gdacs:eventtype", default="unknown", namespaces=ns) or "").lower()
             description = item.findtext("description", default="").strip()
+            gdacs_id = (item.findtext("gdacs:eventid", default="", namespaces=ns) or "").strip()
 
             events.append(
                 SourceEvent(
@@ -170,6 +171,7 @@ class IngestionSwitchboard:
                     description=description,
                     location=(lat, lon),
                     raw={
+                        "id": f"{event_type}-{gdacs_id}" if gdacs_id and event_type else None,
                         "alert_level": alert_level,
                         "title": item.findtext("title", default=""),
                         "link": item.findtext("link", default=""),
