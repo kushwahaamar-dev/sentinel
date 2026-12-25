@@ -37,3 +37,31 @@ test("does not re-add rows already seen", () => {
   const b = mergeLogs(a.logs, [row(1), row(2)], a.cursor);
   assert.equal(b.logs.length, 2);
 });
+
+test("replaces a locally logged line with the server row that echoes it", () => {
+  const local = [{ text: "LIVE FEED: LOCKED ON", status: "ok" as const }];
+  const a = mergeLogs(local, [row(1, "LIVE FEED: LOCKED ON")], EMPTY_CURSOR);
+  assert.deepEqual(a.logs.map((l) => [l.id, l.text]), [[1, "LIVE FEED: LOCKED ON"]]);
+  // the next scan logs it locally again; the server echo replaces it again, no pile-up
+  const withLocal = [...a.logs, { text: "LIVE FEED: LOCKED ON", status: "ok" as const }];
+  const b = mergeLogs(withLocal, [row(1, "LIVE FEED: LOCKED ON"), row(2, "LIVE FEED: LOCKED ON")], a.cursor);
+  assert.deepEqual(b.logs.map((l) => l.id), [1, 2]);
+});
+
+test("a local line is consumed by only one server row", () => {
+  const local = [{ text: "x", status: "ok" as const }];
+  const a = mergeLogs(local, [row(1, "x"), row(2, "x")], EMPTY_CURSOR);
+  assert.deepEqual(a.logs.map((l) => l.id), [1, 2]);
+});
+
+test("detects a recreated database whose newest id equals the old cursor", () => {
+  const a = mergeLogs([], [row(19, "old 19"), row(20, "old 20")], EMPTY_CURSOR);
+  const b = mergeLogs(a.logs, [row(19, "new 19"), row(20, "new 20")], a.cursor);
+  assert.deepEqual(b.logs.map((l) => l.text), ["new 19", "new 20"]);
+});
+
+test("detects a recreated database whose ids overlap and pass the old cursor", () => {
+  const a = mergeLogs([], [row(19, "old 19"), row(20, "old 20")], EMPTY_CURSOR);
+  const b = mergeLogs(a.logs, [row(18, "new 18"), row(19, "new 19"), row(20, "new 20"), row(21, "new 21")], a.cursor);
+  assert.deepEqual(b.logs.map((l) => l.text), ["new 18", "new 19", "new 20", "new 21"]);
+});
