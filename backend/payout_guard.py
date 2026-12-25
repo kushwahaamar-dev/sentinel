@@ -37,7 +37,7 @@ from sqlalchemy import Index, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, SQLModel, select
 
-from backend.config import get_admin_token
+from backend.config import get_admin_token, get_near_match_limits
 from backend.database import SentinelEventDB, get_session
 from backend.policy import distance_km
 
@@ -46,10 +46,6 @@ logger = logging.getLogger(__name__)
 ADMIN_TOKEN_ENV = "SENTINEL_ADMIN_TOKEN"
 MOCK_TX = "0x" + "e" * 64
 TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
-
-# A new event of the same kind this close to a paid or pending one, this soon, waits for an admin.
-NEAR_MATCH_KM = 100.0
-NEAR_MATCH_WINDOW = timedelta(hours=72)
 
 
 def _now() -> datetime:
@@ -64,6 +60,7 @@ def _stamp(value: datetime) -> str:
 class PayoutIntent(SQLModel, table=True):
     __table_args__ = (
         Index("uq_payoutintent_active_event", "event_id", unique=True, sqlite_where=text("status IN ('pending', 'sent')")),
+        Index("uq_payoutintent_tx_hash", "tx_hash", unique=True, sqlite_where=text("tx_hash IS NOT NULL")),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -103,6 +100,20 @@ class PayoutRefused(Exception):
 
 class ResolveRefused(Exception):
     """An operator action that would be unsafe or does not apply."""
+
+
+def _normal_hash(tx_hash: str) -> str:
+    return tx_hash.lower()
+
+
+def _near_match(rows, bucket: str, lat: float, lon: float) -> Optional[str]:
+    """The event id of a paid or pending payout of the same kind, close by and recent. Limits come from settings."""
+    km, hours = get_near_match_limits()
+    cutoff = _now() - timedelta(hours=hours)
+    for row in rows:
+        if row.bucket == bucket and row.created_at >= cutoff and distance_km((lat, lon), (row.lat, row.lon)) <= km:
+            return row.event_id
+    return None
 
 
 # ---- admin auth -----------------------------------------------------------
@@ -223,11 +234,9 @@ async def payout_block_reason(
         if not stable:
             reason = "no_stable_feed_id"
         else:
-            cutoff = _now() - NEAR_MATCH_WINDOW
-            for row in rows:
-                if row.bucket == bucket and row.created_at >= cutoff and distance_km((lat, lon), (row.lat, row.lon)) <= NEAR_MATCH_KM:
-                    reason, matched = "near_match", row.event_id
-                    break
+            matched = _near_match(rows, bucket, lat, lon)
+            if matched:
+                reason = "near_match"
         if reason is None:
             return None
 
@@ -300,11 +309,16 @@ async def begin_intent(
     lon: float,
     event_fields: dict[str, Any],
     vault_usdc: float,
+    disaster_type: str = "",
+    description: str = "",
 ) -> int:
     """Reserve the payout in the database, atomically. Raises PayoutRefused if it must not go ahead.
 
-    One INSERT ... SELECT does the checks and the insert under SQLite's write
-    lock, so two processes sharing the file cannot both pass the balance check.
+    Everything runs in one write transaction (BEGIN IMMEDIATE), so two
+    processes sharing the file are taken one after the other: the checks of
+    the second see the first one's row. The checks are, in order: same event,
+    another payout in flight, vault room, and a close match to a paid or
+    pending payout (recorded as a hold, which an admin can confirm).
     """
     params = {
         "event_id": event_key,
@@ -321,12 +335,39 @@ async def begin_intent(
     }
     async for session in get_session():
         try:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            active = (await session.execute(select(PayoutIntent).where(PayoutIntent.status.in_(("pending", "sent"))))).scalars().all()
+            for row in active:
+                if row.event_id == event_key:
+                    raise PayoutRefused("duplicate_event" if row.status == "sent" else "payout_pending_review")
+            if any(row.status == "pending" for row in active):
+                raise PayoutRefused("payout_halted_pending_review")
+            spent = (await session.execute(text(f"SELECT {_SPENT_UNITS_SQL}"), {"mock_tx": MOCK_TX})).scalar_one()
+            if int(spent) + amount_units > params["budget"]:
+                raise PayoutRefused("insufficient_vault")
+
+            hold = (await session.execute(select(PayoutHold).where(PayoutHold.event_key == event_key))).scalars().first()
+            if hold is None or hold.status != "confirmed":
+                matched = _near_match(active, bucket, lat, lon)
+                if matched:
+                    if hold is None:
+                        session.add(
+                            PayoutHold(
+                                event_key=event_key,
+                                reason="near_match",
+                                matched_event_id=matched,
+                                disaster_type=disaster_type,
+                                description=description[:500],
+                                lat=lat,
+                                lon=lon,
+                            )
+                        )
+                    await session.commit()
+                    raise PayoutRefused("held_for_confirmation")
+
             result = await session.execute(text(_RESERVE_SQL), params)
-            await session.commit()
-        except IntegrityError as exc:
-            await session.rollback()
-            raise PayoutRefused("duplicate_event") from exc
-        if result.rowcount == 1:
+            if result.rowcount != 1:
+                raise PayoutRefused("insufficient_vault")
             row = (
                 (
                     await session.execute(
@@ -336,14 +377,17 @@ async def begin_intent(
                 .scalars()
                 .first()
             )
+            await session.commit()
             return row.id
-        active = (await session.execute(select(PayoutIntent).where(PayoutIntent.status.in_(("pending", "sent"))))).scalars().all()
-        for row in active:
-            if row.event_id == event_key:
-                raise PayoutRefused("duplicate_event" if row.status == "sent" else "payout_pending_review")
-        if any(row.status == "pending" for row in active):
-            raise PayoutRefused("payout_halted_pending_review")
-        raise PayoutRefused("insufficient_vault")
+        except PayoutRefused:
+            await session.rollback()
+            raise
+        except IntegrityError as exc:
+            await session.rollback()
+            raise PayoutRefused("duplicate_event") from exc
+        except BaseException:
+            await session.rollback()
+            raise
     raise RuntimeError("no database session")
 
 
@@ -362,15 +406,31 @@ async def _change_status(session, intent_id: int, new_status: str, *, tx_hash: O
         raise ResolveRefused("payout is not pending")
 
 
-async def record_broadcast(intent_id: int, tx_hash: str) -> None:
-    """Write the hash onto the still-pending row as soon as it is known."""
-    async for session in get_session():
+async def _hash_used_elsewhere(session, tx_hash: str, intent_id: int) -> bool:
+    other = (
         await session.execute(
-            update(PayoutIntent)
-            .where(PayoutIntent.id == intent_id, PayoutIntent.status == "pending")
-            .values(tx_hash=tx_hash, updated_at=_now())
+            select(PayoutIntent.id).where(PayoutIntent.tx_hash == tx_hash, PayoutIntent.id != intent_id)
         )
-        await session.commit()
+    ).first()
+    return other is not None
+
+
+async def record_broadcast(intent_id: int, tx_hash: str) -> None:
+    """Write the hash onto the still-pending row as soon as it is known. A hash already on another payout is refused."""
+    tx_hash = _normal_hash(tx_hash)
+    async for session in get_session():
+        if await _hash_used_elsewhere(session, tx_hash, intent_id):
+            raise ResolveRefused(f"transaction hash {tx_hash} is already recorded on another payout")
+        try:
+            await session.execute(
+                update(PayoutIntent)
+                .where(PayoutIntent.id == intent_id, PayoutIntent.status == "pending")
+                .values(tx_hash=tx_hash, updated_at=_now())
+            )
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise ResolveRefused(f"transaction hash {tx_hash} is already recorded on another payout") from exc
 
 
 async def mark_failed(intent_id: int, note: str) -> None:
@@ -381,10 +441,13 @@ async def mark_failed(intent_id: int, note: str) -> None:
 
 async def finalize_sent(intent_id: int, tx_hash: str) -> None:
     """Mark paid and write the dashboard's event row in one commit, so neither can be lost alone."""
+    tx_hash = _normal_hash(tx_hash)
     async for session in get_session():
         intent = await session.get(PayoutIntent, intent_id)
         if intent is None:
             raise KeyError(intent_id)
+        if await _hash_used_elsewhere(session, tx_hash, intent_id):
+            raise ResolveRefused(f"transaction hash {tx_hash} is already recorded on another payout")
         await _change_status(session, intent_id, "sent", tx_hash=tx_hash, note=None)
         fields = json.loads(intent.event_json)
         session.add(
@@ -396,7 +459,11 @@ async def finalize_sent(intent_id: int, tx_hash: str) -> None:
                 payout_timestamp=_now(),
             )
         )
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise ResolveRefused(f"transaction hash {tx_hash} is already recorded on another payout") from exc
 
 
 async def list_pending() -> list[dict]:
@@ -415,16 +482,34 @@ async def list_pending() -> list[dict]:
     return []
 
 
-async def resolve_intent(event_id: str, tx_hash: Optional[str] = None) -> None:
+async def pending_tx_hash(event_id: str) -> Optional[str]:
+    """The broadcast hash on the event's pending row, if it has one. KeyError if there is no pending row."""
+    async for session in get_session():
+        row = (
+            (await session.execute(select(PayoutIntent).where(PayoutIntent.event_id == event_id, PayoutIntent.status == "pending")))
+            .scalars()
+            .first()
+        )
+        if row is None:
+            raise KeyError(event_id)
+        return row.tx_hash
+    return None
+
+
+async def resolve_intent(event_id: str, tx_hash: Optional[str] = None, *, reverted_hash: Optional[str] = None) -> None:
     """Operator step after checking the chain for a pending payout.
 
     With a tx_hash the payout is recorded as sent (ledger and dashboard).
     Without one it is recorded as failed, which is only correct if the chain
-    shows nothing was sent; the event can then be paid again. Rows that are
-    already sent or failed are never changed.
+    shows nothing was sent; the event can then be paid again. A row that
+    already has a broadcast hash can only be closed that way when the caller
+    proved that exact transaction reverted (reverted_hash). Rows that are
+    already sent or failed are never changed. A hash used by another payout is refused.
     """
     if tx_hash is not None and not TX_HASH_RE.match(tx_hash):
         raise ResolveRefused("tx_hash must be 0x followed by 64 hex characters")
+    if tx_hash is not None:
+        tx_hash = _normal_hash(tx_hash)
     async for session in get_session():
         row = (
             (await session.execute(select(PayoutIntent).where(PayoutIntent.event_id == event_id, PayoutIntent.status != "failed")))
@@ -435,10 +520,16 @@ async def resolve_intent(event_id: str, tx_hash: Optional[str] = None) -> None:
             raise KeyError(event_id)
         if row.status != "pending":
             raise ResolveRefused(f"payout is already {row.status}; it cannot be changed")
-        if tx_hash is not None and row.tx_hash and row.tx_hash.lower() != tx_hash.lower():
+        if tx_hash is not None and row.tx_hash and row.tx_hash.lower() != tx_hash:
             raise ResolveRefused(f"this payout was broadcast as {row.tx_hash}, not {tx_hash}")
+        if tx_hash is not None and await _hash_used_elsewhere(session, tx_hash, row.id):
+            raise ResolveRefused(f"transaction hash {tx_hash} is already recorded on another payout")
+        if tx_hash is None and row.tx_hash and (reverted_hash is None or reverted_hash.lower() != row.tx_hash.lower()):
+            raise ResolveRefused(
+                f"this payout was broadcast as {row.tx_hash}; it can only be closed as not sent once that transaction is shown to have reverted"
+            )
         intent_id = row.id
     if tx_hash is not None:
         await finalize_sent(intent_id, tx_hash)
     else:
-        await mark_failed(intent_id, "operator confirmed nothing was sent")
+        await mark_failed(intent_id, "operator confirmed nothing was sent" if reverted_hash is None else f"reverted: {reverted_hash}")

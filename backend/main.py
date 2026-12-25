@@ -22,6 +22,7 @@ from backend.policy import (
     feed_event_key,
     normalize_text,
     trigger_bucket,
+    near_group,
     usdc_to_units,
 )
 from backend.services.ingestion import IngestionSwitchboard, SourceEvent
@@ -269,7 +270,7 @@ async def _run_pipeline(event: SourceEvent, allow_real_tx: bool):
         blocked = await payout_guard.payout_block_reason(
             event_key,
             stable=stable,
-            bucket=trigger_bucket(event.disaster_type),
+            bucket=near_group(event.disaster_type),
             lat=event.location[0],
             lon=event.location[1],
             disaster_type=event.disaster_type,
@@ -427,9 +428,11 @@ async def _send_real_payout(event: SourceEvent, event_key: str, decision: Decisi
             amount_usdc=decision.payout_amount_usdc,
             amount_units=amount_units,
             to_address=ngo.address,
-            bucket=trigger_bucket(event.disaster_type),
+            bucket=near_group(event.disaster_type),
             lat=event.location[0],
             lon=event.location[1],
+            disaster_type=event.disaster_type,
+            description=event.description,
             event_fields=_event_row_fields(event, decision, ngo),
             vault_usdc=POLICY.vault_balance_usdc,
         )
@@ -727,6 +730,42 @@ async def pending_payouts():
     return {"pending": await payout_guard.list_pending()}
 
 
+RESOLVE_RECEIPT_WAIT_SECONDS = 15
+
+
+async def _reverted_hash_for(event_id: str) -> Optional[str]:
+    """For closing a pending payout as not sent: if it has a broadcast hash, ask the chain once (bounded wait).
+
+    Returns the hash only when the transaction was mined and reverted. A mined
+    success, no answer, or no way to ask the chain all refuse the request.
+    """
+    try:
+        tx_hash = await payout_guard.pending_tx_hash(event_id)
+    except KeyError:
+        return None  # resolve_intent reports the missing row
+    if not tx_hash:
+        return None
+    try:
+        transactor = await asyncio.to_thread(
+            PayoutTransactor,
+            rpc_url=settings.rpc_url,
+            contract_address=settings.contract_address,
+            chain_id=settings.chain_id,
+        )
+        await asyncio.to_thread(transactor.wait_for_receipt, tx_hash, RESOLVE_RECEIPT_WAIT_SECONDS)
+    except PayoutReverted:
+        return tx_hash
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"transaction {tx_hash} was broadcast and its outcome could not be confirmed ({exc}); it may still confirm, so the payout cannot be closed as not sent",
+        )
+    raise HTTPException(
+        status_code=409,
+        detail=f"transaction {tx_hash} was mined successfully; resolve this payout as 'sent' with that hash",
+    )
+
+
 class ResolveRequest(BaseModel):
     event_id: str
     outcome: str  # "sent" or "not_sent"
@@ -745,9 +784,14 @@ async def resolve_payout(req: ResolveRequest):
         raise HTTPException(status_code=400, detail="tx_hash must be empty when outcome is 'not_sent'")
     if req.outcome not in ("sent", "not_sent"):
         raise HTTPException(status_code=400, detail="outcome must be 'sent' or 'not_sent'")
+    reverted_hash = None
+    if req.outcome == "not_sent":
+        reverted_hash = await _reverted_hash_for(req.event_id)
     try:
         async with payout_guard.payout_lock():
-            await payout_guard.resolve_intent(req.event_id, req.tx_hash if req.outcome == "sent" else None)
+            await payout_guard.resolve_intent(
+                req.event_id, req.tx_hash if req.outcome == "sent" else None, reverted_hash=reverted_hash
+            )
     except KeyError:
         raise HTTPException(status_code=404, detail="No such pending payout")
     except payout_guard.ResolveRefused as refused:

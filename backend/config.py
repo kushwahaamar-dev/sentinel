@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,6 +27,18 @@ class Settings(BaseSettings):
         alias="SENTINEL_LEDGER_PERSISTENT",
         description="Operator promise that the database file survives restarts and redeploys. Real payouts are refused without it.",
     )
+    near_match_km: float = Field(
+        default=100.0,
+        ge=0,
+        alias="SENTINEL_NEAR_MATCH_KM",
+        description="A new event of the same kind this close to a paid or pending one is held for an admin.",
+    )
+    near_match_hours: float = Field(
+        default=72.0,
+        ge=0,
+        alias="SENTINEL_NEAR_MATCH_HOURS",
+        description="How long after a payout a nearby event of the same kind is still held.",
+    )
     db_path: str = Field(default="sentinel.db", alias="SENTINEL_DB_PATH", description="SQLite file for logs and the payout ledger.")
     # Blockchain configuration (optional - if not set, uses mock transactions)
     rpc_url: Optional[str] = Field(default=None, alias="RPC_URL", description="Ethereum RPC endpoint (e.g., Sepolia testnet)")
@@ -44,6 +56,23 @@ class Settings(BaseSettings):
     )
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @field_validator("ledger_persistent", mode="before")
+    @classmethod
+    def _persistent_flag(cls, value):
+        """Blank, padded or odd-cased values must not stop startup. Anything but a clear yes is no."""
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
+        return value
+
+    @field_validator("near_match_km", "near_match_hours", mode="before")
+    @classmethod
+    def _blank_limit(cls, value, info):
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return cls.model_fields[info.field_name].default
+        return value
 
 
 @lru_cache
@@ -64,3 +93,12 @@ def get_admin_token() -> Optional[str]:
         return None
     token = (token or "").strip()
     return token or None
+
+
+def get_near_match_limits() -> tuple[float, float]:
+    """(km, hours) for the near-duplicate hold, read fresh. Falls back to the defaults if the settings cannot be loaded."""
+    try:
+        settings = Settings()
+        return settings.near_match_km, settings.near_match_hours
+    except Exception:
+        return 100.0, 72.0

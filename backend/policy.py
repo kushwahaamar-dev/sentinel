@@ -40,6 +40,26 @@ def trigger_bucket(disaster_type: str) -> str:
     return "other"
 
 
+_GDACS_BUCKETS = {"eq": "quake", "tc": "storm", "wf": "fire", "vo": "fire", "dr": "other"}
+_TSUNAMI_RE = re.compile(r"tsunami|\bts\b")
+
+
+@lru_cache(maxsize=512)
+def near_group(disaster_type: str) -> str:
+    """Kind of event, for the near-duplicate hold only. Never decides whether an event may be paid.
+
+    GDACS codes (eq, tc, wf, vo, dr) land in the same groups as the EONET and
+    NWS names for them, and a tsunami counts with earthquakes, since one
+    usually follows the other.
+    """
+    t = normalize_text(disaster_type)
+    if t in _GDACS_BUCKETS:
+        return _GDACS_BUCKETS[t]
+    if _TSUNAMI_RE.search(t):
+        return "quake"
+    return trigger_bucket(t)
+
+
 def compute_event_id(source: str, disaster_type: str, description: str, location: Tuple[float, float]) -> str:
     h = hashlib.sha1()
     h.update(normalize_text(source).encode())

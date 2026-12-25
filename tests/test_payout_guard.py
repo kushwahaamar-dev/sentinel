@@ -45,7 +45,9 @@ class FakeTransactor:
             raise RuntimeError("rpc exploded")
         if FakeTransactor.behaviour == "none":
             return None
-        return FAKE_TX
+        # the first send of a test returns FAKE_TX; later ones get their own hash, as a chain would
+        n = len(FakeTransactor.sends)
+        return FAKE_TX if n == 1 else "0x" + format(n, "x").rjust(64, "a")
 
     def wait_for_receipt(self, tx_hash, timeout=0):
         if FakeTransactor.behaviour == "reverted":
