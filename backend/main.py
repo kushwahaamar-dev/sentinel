@@ -230,7 +230,6 @@ async def process_event_pipeline(event: SourceEvent):
     ngo_selected = ngo_manager.select_recipient(
         disaster_type=event.disaster_type,
         location=event.location,
-        severity=event.severity,
     )
     if not ngo_selected:
         await _append_logs(
@@ -600,7 +599,6 @@ async def get_eligible_ngos(req: EligibleNGOsRequest):
     eligible, selected = ngo_manager.get_eligible(
         disaster_type=req.disaster_type,
         location=(req.location[0], req.location[1]),
-        severity=req.severity,
     )
     return {
         "eligible": eligible,

@@ -289,8 +289,7 @@ universal-sentinel/
 │   ├── services/
 │   │   ├── ingestion.py        # Observer (API polling)
 │   │   ├── onchain.py          # Blockchain transaction executor
-│   │   ├── ngo_manager.py      # NGO verification & selection
-│   │   └── onchain_solana.py   # Solana alternative (optional)
+│   │   └── ngo_manager.py      # NGO verification & selection
 │   └── data/
 │       ├── scenarios.json      # MOCK mode scenarios
 │       └── ngos.json           # Pre-verified NGO wallets

@@ -98,7 +98,6 @@ class NGOManager:
         self,
         disaster_type: str,
         location: Tuple[float, float],
-        severity: Optional[str] = None,
     ) -> Optional[NGO]:
         """Select the most appropriate verified NGO for a disaster.
 
@@ -145,7 +144,6 @@ class NGOManager:
         self,
         disaster_type: str,
         location: Tuple[float, float],
-        severity: Optional[str] = None,
     ) -> Tuple[List[Dict[str, object]], Optional[NGO]]:
         """Return all verified NGOs eligible for a disaster plus the selected recipient."""
         disaster_lower = (disaster_type or "").strip().lower()
@@ -168,7 +166,7 @@ class NGOManager:
                 "is_ingo": "international" in ngo.name.lower() or "global" in regions,
             })
 
-        selected = self.select_recipient(disaster_type, location, severity)
+        selected = self.select_recipient(disaster_type, location)
         return eligible, selected
 
     def _get_region(self, lat: float, lon: float) -> str:
