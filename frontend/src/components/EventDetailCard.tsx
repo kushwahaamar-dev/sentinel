@@ -2,6 +2,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { X, AlertTriangle, Activity, Thermometer, Wind, MapPin, Zap, Loader2, CheckCircle, ExternalLink } from "lucide-react";
 import { soundEngine } from "../utils/sounds";
+import { txExplorerUrl } from "../utils/explorer";
 import { SentinelEvent, Decision } from "../types";
 
 type Props = {
@@ -41,10 +42,7 @@ export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComple
       alert("No payout transaction associated with this event yet.");
       return;
     }
-    const url = hash.startsWith("0x")
-      ? `https://etherscan.io/tx/${hash}`
-      : `https://solscan.io/tx/${hash}`;
-    window.open(url, "_blank");
+    window.open(txExplorerUrl(hash), "_blank");
   };
 
   const runAnalysis = async () => {
@@ -221,7 +219,7 @@ export function EventDetailCard({ event, onClose, mode, apiUrl, onAnalysisComple
               {showRaw ? "Hide Raw Data" : "Raw Data"}
             </button>
             <button 
-              onClick={() => openExplorer()}
+              onClick={() => openExplorer(analysisResult?.tx_hash)}
               className={`flex-1 text-xs uppercase tracking-wider py-3 rounded-lg border transition ${
                 event.txHash || analysisResult?.tx_hash
                   ? "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/30 cursor-pointer" 

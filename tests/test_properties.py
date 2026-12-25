@@ -235,3 +235,40 @@ def test_event_bucket_and_id_properties(source: str, disaster: str, desc: str, l
     assert len(eid1) == 16
     assert eid1 == eid2
     int(eid1, 16)
+
+
+# GDACS event codes must land in a real trigger bucket and match NGO types.
+
+class _FakeResponse:
+    def __init__(self, text: str):
+        self.text = text
+
+    def raise_for_status(self) -> None:
+        pass
+
+
+class _FakeClient:
+    def __init__(self, text: str):
+        self._text = text
+
+    def get(self, *args, **kwargs):
+        return _FakeResponse(self._text)
+
+
+def test_gdacs_event_codes_map_to_buckets_and_ngos():
+    from backend.services.ingestion import IngestionSwitchboard
+
+    items = "".join(
+        f"""<item><gdacs:eventtype>{code.upper()}</gdacs:eventtype><gdacs:alertlevel>Red</gdacs:alertlevel>
+        <georss:point>10.0 20.0</georss:point><description>d</description></item>"""
+        for code in ("tc", "wf", "eq")
+    )
+    xml = (
+        '<rss xmlns:gdacs="http://www.gdacs.org" xmlns:georss="http://www.georss.org/georss">'
+        f"<channel>{items}</channel></rss>"
+    )
+    events, _ = IngestionSwitchboard(client=_FakeClient(xml)).fetch_gdacs()
+    buckets = {e.disaster_type: trigger_bucket(e.disaster_type) for e in events}
+    assert set(buckets.values()) == {"storm", "fire", "quake"}
+    for e in events:
+        assert _NGO_MGR.select_recipient(e.disaster_type, e.location) is not None

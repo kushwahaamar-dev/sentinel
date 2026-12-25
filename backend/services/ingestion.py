@@ -101,6 +101,18 @@ class IngestionResult:
     logs: List[str] = field(default_factory=list)
 
 
+# GDACS reports two-letter event codes; the policy buckets and NGO matching work on words.
+GDACS_EVENT_TYPES = {
+    "eq": "earthquake",
+    "tc": "tropical storm",
+    "fl": "flood",
+    "vo": "volcano",
+    "wf": "wildfire",
+    "dr": "drought",
+    "ts": "tsunami",
+}
+
+
 class IngestionSwitchboard:
     """Route between live sources and mock scenarios based on SENTINEL_MODE."""
 
@@ -154,6 +166,7 @@ class IngestionSwitchboard:
                 continue
 
             event_type = (item.findtext("gdacs:eventtype", default="unknown", namespaces=ns) or "").lower()
+            event_type = GDACS_EVENT_TYPES.get(event_type, event_type)
             description = item.findtext("description", default="").strip()
 
             events.append(

@@ -15,6 +15,8 @@ from backend.agent import get_ai_decision
 from backend.config import get_settings
 from backend.database import SentinelEventDB, SentinelLog, get_session, init_db
 from backend.policy import (
+    ALLOWED_CORS_ORIGINS,
+    VERCEL_ORIGIN_RE,
     DEFAULT_INITIAL_VAULT_USDC,
     compute_event_id,
     enforce_decision_policy,
@@ -38,6 +40,14 @@ SOURCE_STATUS_CACHE: dict[str, dict] = {
     "nws": {"status": "unknown", "last_check": None, "events": 0},
 }
 STARTUP_TIME = datetime.now(timezone.utc)
+
+
+def _ingest():
+    switchboard = IngestionSwitchboard()
+    try:
+        return switchboard.ingest()
+    finally:
+        switchboard.close()
 
 
 async def _append_logs(*entries: Tuple[str, str]) -> None:
@@ -85,7 +95,7 @@ async def background_poller():
                 continue
 
             logger.info("Running background poll...")
-            result = IngestionSwitchboard().ingest()
+            result = _ingest()
 
             now = datetime.now(timezone.utc).isoformat()
             source_counts = Counter(e.source for e in result.events)
@@ -128,12 +138,8 @@ app = FastAPI(title="Universal Sentinel API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://sentinel-sigma-five.vercel.app",
-        "https://sentinel-sigma-five.vercel.app/",
-        "http://localhost:5173",
-    ],
-    allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.vercel\.app/?$",
+    allow_origins=list(ALLOWED_CORS_ORIGINS),
+    allow_origin_regex=VERCEL_ORIGIN_RE.pattern,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -185,6 +191,7 @@ async def get_status():
 
         return {
             "mode": settings.sentinel_mode,
+            "ai_model": settings.gemini_model,
             "processing": False,
             "logs": [{"text": l.text, "status": l.status} for l in reversed(logs)],
             "vault_balance": max(0.0, POLICY.vault_balance_usdc - spent),
@@ -367,7 +374,7 @@ class AnalyzeRequest(BaseModel):
 @app.post("/simulate")
 async def simulate(req: SimulationRequest):
     await _append_logs(("SYSTEM: STARTING SCAN SEQUENCE...", "ok"))
-    result = IngestionSwitchboard().ingest()
+    result = _ingest()
 
     events_to_process = result.events
     if req.scenario_type:
@@ -394,7 +401,7 @@ async def live_ingest():
     if settings.sentinel_mode != "LIVE":
         raise HTTPException(status_code=400, detail="Not in LIVE mode")
 
-    result = IngestionSwitchboard().ingest()
+    result = _ingest()
     if result.logs:
         await _append_logs(*((log, "ok") for log in result.logs))
 
@@ -506,7 +513,7 @@ async def get_policy():
             "triggers": POLICY.triggers,
             "high_risk_zones": POLICY.high_risk_zones,
             "ai_confidence_threshold": POLICY.ai_confidence_threshold,
-            "ai_model": "gemini-1.5-flash",
+            "ai_model": settings.gemini_model,
             "data_sources": ["GDACS", "NASA EONET", "NOAA NWS"],
         }
 

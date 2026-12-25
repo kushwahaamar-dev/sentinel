@@ -59,13 +59,18 @@ class PayoutTransactor:
         tx = self.build_payout_tx(to_address, amount_units, reason, gas_limit)
         signed = self.account.sign_transaction(tx)
         logger.info("Signed payout tx to %s for %s units", to_address, amount_units)
-        return signed.raw_transaction.hex()
+        return "0x" + bytes(signed.raw_transaction).hex()
 
     def send_payout(self, to_address: str, amount_units: int, reason: str, gas_limit: int = 300000) -> Optional[str]:
         try:
             raw_tx = self.sign_payout(to_address, amount_units, reason, gas_limit)
             tx_hash = self.w3.eth.send_raw_transaction(raw_tx)
-            return tx_hash.hex()
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+            tx_hash_hex = "0x" + bytes(tx_hash).hex()
+            if receipt["status"] != 1:
+                logger.error("Payout tx %s reverted", tx_hash_hex)
+                return None
+            return tx_hash_hex
         except Exception as exc:
             logger.error("Failed to send payout tx: %s", exc)
             return None

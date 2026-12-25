@@ -36,16 +36,18 @@ export function StatsPanel({ apiUrl }: Props) {
   const [open, setOpen] = useState(false);
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchStats = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch(`${apiUrl}/statistics`);
-      if (res.ok) {
-        setStats(await res.json());
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setStats(await res.json());
     } catch (e) {
       console.error("Failed to fetch stats:", e);
+      setError("Could not load statistics. Use refresh to retry.");
     } finally {
       setLoading(false);
     }
@@ -173,6 +175,8 @@ export function StatsPanel({ apiUrl }: Props) {
                     </div>
                   </div>
                 </div>
+              ) : error && !loading ? (
+                <div className="flex items-center justify-center h-40 text-sm text-rose-300">{error}</div>
               ) : (
                 <div className="flex items-center justify-center h-40">
                   <RefreshCw size={24} className="animate-spin text-neon" />

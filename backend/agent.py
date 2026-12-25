@@ -81,7 +81,7 @@ def get_ai_decision(disaster_type: str, raw_data: Dict[str, Any], location: str)
         logger.info("LIVE MODE: No Gemini API key, using intelligent fallback")
         return _intelligent_fallback(disaster_type, raw_data, location)
 
-    model = genai.GenerativeModel("gemini-1.5-flash")
+    model = genai.GenerativeModel(settings.gemini_model)
 
     prompt = f"""
     ROLE: You are the Chief Risk Officer for an Autonomous Insurance Fund.
@@ -155,7 +155,10 @@ def _intelligent_fallback(disaster_type: str, raw_data: Dict[str, Any], location
     is_red_alert = severity in ("red", "severe", "extreme", "warning")
     
     if "quake" in dt_lower or "earthquake" in dt_lower or "eq" in dt_lower:
-        magnitude = raw_data.get("magnitude", 0)
+        try:
+            magnitude = float(raw_data.get("magnitude") or 0)
+        except (TypeError, ValueError):
+            magnitude = 0.0
         if magnitude >= 7.0 or is_red_alert:
             return {
                 "authorization": "YES",

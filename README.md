@@ -110,6 +110,7 @@ Open `http://localhost:5173`
 ### Required for Basic Operation
 - `SENTINEL_MODE` — `MOCK` (offline demos) or `LIVE` (real APIs)
 - `GEMINI_API_KEY` — Google AI Studio API key (optional, uses fallback if missing)
+- `GEMINI_MODEL` — Gemini model id (optional, defaults to `gemini-2.5-flash`)
 
 ### Required for LIVE Blockchain Transactions
 - `SENTINEL_PRIVATE_KEY` — EVM private key for AI agent wallet (0x...)

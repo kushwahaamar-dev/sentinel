@@ -14,6 +14,7 @@ import { ToastContainer, createToast, ToastType } from "./components/Toast";
 import { DisasterAlert } from "./components/DisasterAlert";
 import { SentinelEvent, Decision } from "./types";
 import { soundEngine } from "./utils/sounds";
+import { txExplorerUrl } from "./utils/explorer";
 import { ShieldCheck, Loader2, ExternalLink, RefreshCw } from "lucide-react";
 
 type Toast = {
@@ -33,8 +34,6 @@ const getApiUrl = () => {
   return url.replace(/\/+$/, ""); // Remove trailing slashes
 };
 const API_URL = getApiUrl();
-const ETHERSCAN_BASE = "https://etherscan.io/tx/";
-const SOLSCAN_BASE = "https://solscan.io/tx/";
 
 const NGO_REASON_FALLBACK = "Selected based on region match and disaster type support";
 
@@ -78,6 +77,7 @@ export default function App() {
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<SentinelEvent | null>(null);
   const [mode, setMode] = useState<"LIVE" | "MOCK" | "UNKNOWN">("UNKNOWN");
+  const [aiModel, setAiModel] = useState("AI model");
   const [liveBooted, setLiveBooted] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [lastPollTime, setLastPollTime] = useState<Date | null>(null);
@@ -131,6 +131,7 @@ export default function App() {
       .then(res => res.json())
       .then(data => {
         setMode(data.mode === "LIVE" ? "LIVE" : "MOCK");
+        if (data.ai_model) setAiModel(data.ai_model);
         setVaultBalance(data.vault_balance || 10000);
         logLine(`BACKEND: ONLINE [${data.mode}]`, "ok");
         soundEngine.play("success");
@@ -562,7 +563,7 @@ export default function App() {
                   {processing ? (
                     <div className="flex items-center gap-2">
                        <Loader2 className="h-4 w-4 animate-spin text-neon" />
-                       <span className="text-neon">Gemini 1.5 Flash analyzing data...</span>
+                       <span className="text-neon">{aiModel} analyzing data...</span>
                     </div>
                   ) : decision?.reasoning || "System standing by for telemetry."}
                 </div>
@@ -584,7 +585,7 @@ export default function App() {
                   <div className="mt-3 pt-3 border-t border-white/10">
                     <a
                       className="flex items-center gap-2 text-xs text-neon hover:text-white transition-colors group"
-                      href={`${decision.tx_hash.startsWith("0x") ? ETHERSCAN_BASE : SOLSCAN_BASE}${decision.tx_hash}`}
+                      href={txExplorerUrl(decision.tx_hash)}
                       target="_blank"
                       rel="noreferrer"
                     >

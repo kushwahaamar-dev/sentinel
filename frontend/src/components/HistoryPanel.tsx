@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { History, X, RefreshCw, ExternalLink, CheckCircle, XCircle, Activity, Flame, Wind } from "lucide-react";
+import { txExplorerUrl } from "../utils/explorer";
 
 type HistoryEvent = {
   id: number;
@@ -43,17 +44,19 @@ export function HistoryPanel({ apiUrl }: Props) {
   const [open, setOpen] = useState(false);
   const [events, setEvents] = useState<HistoryEvent[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchHistory = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch(`${apiUrl}/history?limit=20`);
-      if (res.ok) {
-        const data = await res.json();
-        setEvents(data.events || []);
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setEvents(data.events || []);
     } catch (e) {
       console.error("Failed to fetch history:", e);
+      setError("Could not load history. Use refresh to retry.");
     } finally {
       setLoading(false);
     }
@@ -64,10 +67,7 @@ export function HistoryPanel({ apiUrl }: Props) {
   }, [open]);
 
   const openExplorer = (tx: string) => {
-    const url = tx.startsWith("0x")
-      ? `https://etherscan.io/tx/${tx}`
-      : `https://solscan.io/tx/${tx}`;
-    window.open(url, "_blank");
+    window.open(txExplorerUrl(tx), "_blank");
   };
 
   return (
@@ -124,6 +124,8 @@ export function HistoryPanel({ apiUrl }: Props) {
                   <div className="flex items-center justify-center h-40">
                     <RefreshCw size={24} className="animate-spin text-neon" />
                   </div>
+                ) : error ? (
+                  <div className="flex items-center justify-center h-40 text-sm text-rose-300">{error}</div>
                 ) : events.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-40 text-slate-500">
                     <History size={32} className="mb-2 opacity-50" />
@@ -143,7 +145,7 @@ export function HistoryPanel({ apiUrl }: Props) {
                           </div>
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2 mb-1">
-                              <span className="text-sm font-medium text-white truncate">{event.description.slice(0, 50)}...</span>
+                              <span className="text-sm font-medium text-white truncate">{event.description.length > 50 ? `${event.description.slice(0, 50)}...` : event.description}</span>
                               {event.payout_tx ? (
                                 <CheckCircle size={14} className="text-emerald-400 shrink-0" />
                               ) : (

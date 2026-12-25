@@ -19,7 +19,13 @@ _RE_SPACES = re.compile(r"\s+")
 _BUCKET_QUAKE_RE = re.compile(r"earthquake|quake|seismic|\beq\b")
 _BUCKET_FIRE_RE = re.compile(r"wildfires?|fire|volcano(?:es)?|thermal")
 _BUCKET_STORM_RE = re.compile(r"hurricane|cyclone|typhoon|storm|tornado|flood|tsunami|\bfl\b|\bts\b")
-_VERCEL_ORIGIN_RE = re.compile(r"^https://[a-zA-Z0-9-]+\.vercel\.app/?$")
+VERCEL_ORIGIN_RE = re.compile(r"^https://[a-zA-Z0-9-]+\.vercel\.app/?$")
+
+ALLOWED_CORS_ORIGINS = frozenset({
+    "https://sentinel-sigma-five.vercel.app",
+    "https://sentinel-sigma-five.vercel.app/",
+    "http://localhost:5173",
+})
 
 
 def normalize_text(s: str) -> str:
@@ -50,13 +56,9 @@ def compute_event_id(source: str, disaster_type: str, description: str, location
 
 def is_allowed_cors_origin(origin: str) -> bool:
     """Check whether an HTTP Origin header is permitted by Sentinel's CORS policy."""
-    if origin in {
-        "https://sentinel-sigma-five.vercel.app",
-        "https://sentinel-sigma-five.vercel.app/",
-        "http://localhost:5173",
-    }:
+    if origin in ALLOWED_CORS_ORIGINS:
         return True
-    return bool(_VERCEL_ORIGIN_RE.match(origin))
+    return bool(VERCEL_ORIGIN_RE.match(origin))
 
 
 def sanitize_api_url(url: str) -> str:

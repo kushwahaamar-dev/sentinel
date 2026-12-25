@@ -89,6 +89,11 @@ export function GlobeView({ events, userLocation, onEventClick }: Props) {
     const stars = new THREE.Points(starGeometry, starMaterial);
     scene.add(stars);
 
+    return () => {
+      scene.remove(stars);
+      starGeometry.dispose();
+      starMaterial.dispose();
+    };
   }, []);
 
   // Update camera if event happens

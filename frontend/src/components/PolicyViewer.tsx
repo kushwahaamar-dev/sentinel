@@ -24,16 +24,18 @@ export function PolicyViewer({ apiUrl }: Props) {
   const [open, setOpen] = useState(false);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchPolicy = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch(`${apiUrl}/policy`);
-      if (res.ok) {
-        setPolicy(await res.json());
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setPolicy(await res.json());
     } catch (e) {
       console.error("Failed to fetch policy:", e);
+      setError("Could not load the policy. Use refresh to retry.");
     } finally {
       setLoading(false);
     }
@@ -176,6 +178,8 @@ export function PolicyViewer({ apiUrl }: Props) {
                     </div>
                   </div>
                 </div>
+              ) : error && !loading ? (
+                <div className="flex items-center justify-center h-40 text-sm text-rose-300">{error}</div>
               ) : (
                 <div className="flex items-center justify-center h-40">
                   <RefreshCw size={24} className="animate-spin text-neon" />

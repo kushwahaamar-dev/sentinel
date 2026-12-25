@@ -12,6 +12,7 @@ class Settings(BaseSettings):
         default="MOCK", alias="SENTINEL_MODE", description="Toggle between live APIs and mock scenarios."
     )
     gemini_api_key: Optional[str] = Field(default=None, alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
     owm_api_key: Optional[str] = Field(default=None, alias="OWM_API_KEY")
     sentinel_private_key: Optional[str] = Field(default=None, alias="SENTINEL_PRIVATE_KEY")
     etherscan_base_url: str = Field(
