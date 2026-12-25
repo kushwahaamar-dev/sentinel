@@ -6,13 +6,14 @@ import logging
 import os
 from typing import List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlmodel import desc, func, select
 
 from backend.agent import get_ai_decision
 from backend.config import get_settings
+from backend import payout_guard
 from backend.database import SentinelEventDB, SentinelLog, get_session, init_db
 from backend.policy import (
     DEFAULT_INITIAL_VAULT_USDC,
@@ -192,10 +193,44 @@ async def get_status():
         }
 
 
-async def process_event_pipeline(event: SourceEvent):
-    """Run the full pipeline: Observer -> Judge -> Policy Guard -> Vault."""
+async def process_event_pipeline(event: SourceEvent, allow_real_tx: bool = False):
+    """Run the full pipeline: Observer -> Judge -> Policy Guard -> Vault.
+
+    Real transactions are only sent when allow_real_tx is set (admin callers).
+    One lock covers the vault balance read through the recorded payout, so
+    concurrent events cannot both pass the balance check.
+    """
+    async with payout_guard.payout_lock():
+        return await _run_pipeline(event, allow_real_tx)
+
+
+def _real_tx_possible(allow_real_tx: bool) -> bool:
+    return bool(
+        allow_real_tx
+        and settings.sentinel_mode != "MOCK"
+        and settings.sentinel_private_key
+        and settings.rpc_url
+        and settings.contract_address
+        and settings.chain_id is not None
+    )
+
+
+async def _run_pipeline(event: SourceEvent, allow_real_tx: bool):
     logger.info(f"Processing event: {event.description}")
     await _append_logs((f"STEP 1: DISASTER DETECTED - {event.description}", "warn"))
+
+    if _real_tx_possible(allow_real_tx):
+        blocked = await payout_guard.payout_block_reason(_event_id(event))
+        if blocked:
+            await _append_logs((f"STEP 2: PAYOUT WITHHELD ({blocked}) - see payout ledger", "fail"))
+            held = DecisionResponse(
+                authorization="NO",
+                decision="DENY",
+                confidence_score=0,
+                reasoning=f"Payout withheld: {blocked}",
+                payout_amount_usdc="0",
+            )
+            return ProcessingResult(event=event, ai_decision=held, status=blocked)
 
     # Compute remaining vault balance before authorizing payout
     vault_balance = POLICY.vault_balance_usdc
@@ -264,7 +299,10 @@ async def process_event_pipeline(event: SourceEvent):
                     and settings.contract_address
                     and settings.chain_id is not None
                 )
-                if not blockchain_configured:
+                if not allow_real_tx:
+                    tx_hash = "0x" + "e" * 64
+                    await _append_logs(("LIVE MODE: no admin token on this request, using mock transaction", "warn"))
+                elif not blockchain_configured:
                     tx_hash = "0x" + "e" * 64
                     await _append_logs((
                         "LIVE MODE: Blockchain not fully configured (missing RPC_URL, CONTRACT_ADDRESS, or CHAIN_ID), using mock transaction",
@@ -279,15 +317,32 @@ async def process_event_pipeline(event: SourceEvent):
                         chain_id=settings.chain_id,
                     )
                     amount_units = int(float(decision.payout_amount_usdc) * 1e6)
-                    tx_hash = transactor.send_payout(
-                        to_address=ngo_selected.address,
-                        amount_units=amount_units,
-                        reason=f"Disaster: {event.description[:100]}",
+                    intent_id = await payout_guard.begin_intent(
+                        _event_id(event), decision.payout_amount_usdc, ngo_selected.address
                     )
+                    try:
+                        tx_hash = transactor.send_payout(
+                            to_address=ngo_selected.address,
+                            amount_units=amount_units,
+                            reason=f"Disaster: {event.description[:100]}",
+                        )
+                    except Exception as send_error:
+                        raise payout_guard.PayoutOutcomeUnknown(str(send_error)) from send_error
                     if not tx_hash:
-                        raise ValueError("Transaction failed - no hash returned")
+                        raise payout_guard.PayoutOutcomeUnknown("no tx hash returned")
+                    try:
+                        await payout_guard.mark_sent(intent_id, tx_hash)
+                    except Exception as ledger_error:
+                        logger.critical("Payout SENT (%s) but ledger update failed: %s", tx_hash, ledger_error)
                     await _append_logs((f"REAL BLOCKCHAIN TRANSACTION CONFIRMED: {tx_hash}", "ok"))
                     logger.info(f"Real blockchain transaction executed: {tx_hash}")
+            except payout_guard.PayoutOutcomeUnknown as unknown:
+                logger.critical("Payout outcome unknown for event %s: %s", _event_id(event), unknown)
+                await _append_logs((
+                    f"PAYOUT OUTCOME UNKNOWN ({unknown}). Real payouts are halted until an operator checks the chain.",
+                    "fail",
+                ))
+                return ProcessingResult(event=event, ai_decision=decision, status="payout_pending_review")
             except Exception as tx_error:
                 logger.error(f"Blockchain transaction error: {tx_error}")
                 await _append_logs((f"BLOCKCHAIN TRANSACTION FAILED: {tx_error}", "fail"))
@@ -366,7 +421,7 @@ class AnalyzeRequest(BaseModel):
 
 
 @app.post("/simulate")
-async def simulate(req: SimulationRequest):
+async def simulate(req: SimulationRequest, is_admin: bool = Depends(payout_guard.optional_admin)):
     await _append_logs(("SYSTEM: STARTING SCAN SEQUENCE...", "ok"))
     result = IngestionSwitchboard().ingest()
 
@@ -385,7 +440,7 @@ async def simulate(req: SimulationRequest):
         await _append_logs(("SCAN COMPLETE: NO ACTIONABLE EVENTS", "warn"))
         return {"message": "No events found", "events": []}
 
-    results = [await process_event_pipeline(event) for event in events_to_process]
+    results = [await process_event_pipeline(event, allow_real_tx=is_admin) for event in events_to_process]
     return {"message": "Scan complete", "results": results}
 
 
@@ -410,7 +465,7 @@ async def live_ingest():
 
 
 @app.post("/analyze")
-async def analyze(req: AnalyzeRequest):
+async def analyze(req: AnalyzeRequest, is_admin: bool = Depends(payout_guard.optional_admin)):
     """Analyze a selected live event via Gemini + (optional) payout."""
     ev = SourceEvent(
         source=req.source,
@@ -420,7 +475,7 @@ async def analyze(req: AnalyzeRequest):
         raw=req.raw,
         severity=req.severity,
     )
-    res = await process_event_pipeline(ev)
+    res = await process_event_pipeline(ev, allow_real_tx=is_admin)
     return {"result": res}
 
 
@@ -522,7 +577,13 @@ async def get_source_status():
     }
 
 
-@app.post("/policy/update")
+@app.get("/payouts/pending", dependencies=[Depends(payout_guard.require_admin)])
+async def pending_payouts():
+    """Real payouts whose outcome is unknown; they halt further real payouts."""
+    return {"pending": await payout_guard.list_pending()}
+
+
+@app.post("/policy/update", dependencies=[Depends(payout_guard.require_admin)])
 async def update_policy(
     max_payout: Optional[int] = None,
     confidence_threshold: Optional[int] = None,
@@ -543,7 +604,7 @@ class ModeToggleRequest(BaseModel):
     mode: str  # "LIVE" or "MOCK"
 
 
-@app.post("/mode/toggle")
+@app.post("/mode/toggle", dependencies=[Depends(payout_guard.require_admin)])
 async def toggle_mode(req: ModeToggleRequest):
     """Toggle between LIVE and MOCK modes at runtime."""
     new_mode = req.mode.upper()

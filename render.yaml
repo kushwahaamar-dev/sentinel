@@ -22,4 +22,6 @@ services:
         sync: false
       - key: CHAIN_ID
         sync: false
+      - key: SENTINEL_ADMIN_TOKEN
+        sync: false
     healthCheckPath: /status

@@ -30,7 +30,7 @@ def get_ai_decision(disaster_type: str, raw_data: Dict[str, Any], location: str)
     Internal structure includes reasoning for logging, but final authorization is binary.
     """
     # Mock Mode Bypass
-    if settings.sentinel_mode == "MOCK":
+    if get_settings().sentinel_mode == "MOCK":
         logger.info("MOCK MODE: Returning deterministic AI decision.")
         dt_lower = disaster_type.lower()
         
